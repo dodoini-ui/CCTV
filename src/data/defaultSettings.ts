@@ -39,6 +39,7 @@ export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
   customLogoDataUrl: null,
 
   navDashboardLabel: 'Dashboard',
+  navLiveViewLabel: 'Live View',
   navAlertsLabel: 'Peringatan',
   navSettingsLabel: 'General Setting',
 

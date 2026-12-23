@@ -28,6 +28,8 @@ import {
   Moon,
   Zap,
   MonitorDown,
+  Maximize,
+  Minimize2,
   LogOut,
   Loader2,
 } from 'lucide-react';
@@ -210,8 +212,11 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
 
-  // Navigation, Theme, General Settings, On-Demand Live View, Grid Layout & Drag-and-Drop state
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'users' | 'settings'>('dashboard');
+  // Navigation, Theme, General Settings, On-Demand Live View, Video Wall, Grid Layout & Drag-and-Drop state
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'liveview' | 'alerts' | 'users' | 'settings'>('dashboard');
+  const [videoWallActive, setVideoWallActive] = useState<boolean>(false);
+  const [videoWallFocusRoomId, setVideoWallFocusRoomId] = useState<string | null>(null);
+  const videoWallContainerRef = useRef<HTMLDivElement | null>(null);
   const [theme, setTheme] = useState<AppTheme>(loadSavedTheme);
   const [generalSettings, setGeneralSettings] = useState<GeneralSettings>(loadSavedGeneralSettings);
   const [alertReportSettings, setAlertReportSettings] = useState<AlertReportSettings>(
@@ -559,12 +564,75 @@ export default function App() {
 
   const handleLogout = async () => {
     serverHydratedRef.current = false;
+    setVideoWallActive(false);
+    setVideoWallFocusRoomId(null);
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => undefined);
+    }
     await logoutApi();
     setCurrentUser(null);
     setActiveTab('dashboard');
     setOpenLiveViewIds({});
     setRoomOrder([]);
   };
+
+  const handleEnterVideoWall = useCallback(async () => {
+    setActiveTab('liveview');
+    setVideoWallFocusRoomId(null);
+    setVideoWallActive(true);
+    // Request browser native fullscreen on the Video Wall container (falls back cleanly to fixed inset-0)
+    setTimeout(() => {
+      const el = videoWallContainerRef.current;
+      if (el && typeof el.requestFullscreen === 'function' && !document.fullscreenElement) {
+        el.requestFullscreen().catch(() => undefined);
+      }
+    }, 30);
+  }, []);
+
+  const handleExitVideoWall = useCallback(async () => {
+    setVideoWallFocusRoomId(null);
+    setVideoWallActive(false);
+    if (document.fullscreenElement) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const handleToggleVideoWallFocus = useCallback((roomId: string) => {
+    setVideoWallFocusRoomId((prev) => (prev === roomId ? null : roomId));
+  }, []);
+
+  // Sync Video Wall state when user presses ESC or exits browser native fullscreen
+  useEffect(() => {
+    if (!videoWallActive) return;
+    let enteredNative = false;
+    const onFsChange = () => {
+      if (document.fullscreenElement === videoWallContainerRef.current) {
+        enteredNative = true;
+      } else if (enteredNative && !document.fullscreenElement) {
+        setVideoWallFocusRoomId(null);
+        setVideoWallActive(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (videoWallFocusRoomId) {
+          setVideoWallFocusRoomId(null);
+        } else {
+          setVideoWallActive(false);
+        }
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [videoWallActive, videoWallFocusRoomId]);
 
   // Save rooms to localStorage
   useEffect(() => {
@@ -1099,8 +1167,11 @@ export default function App() {
   }, []);
 
   const handleOpenRoomLiveView = useCallback((roomId: string) => {
-    setActiveTab('dashboard');
+    setActiveTab('liveview');
     setOpenLiveViewIds((prev) => ({ ...prev, [roomId]: true }));
+    if (videoWallActive) {
+      setVideoWallFocusRoomId(roomId);
+    }
     // Dismiss persistent popup ONLY when Open View is clicked, and mark alerts for this room as viewed
     setPendingPopups((prev) => {
       if (!prev[roomId]) return prev;
@@ -1129,7 +1200,7 @@ export default function App() {
         block: 'center',
       });
     }, 80);
-  }, [windowCount]);
+  }, [windowCount, videoWallActive]);
 
   const handleUpdateZone = useCallback((roomId: string, zone: DetectionZone) => {
     setRooms((prev) =>
@@ -1565,7 +1636,7 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Primary Navigation: Dashboard vs Peringatan vs General Setting */}
+            {/* Primary Navigation: Dashboard vs Live View vs Peringatan vs User vs General Setting */}
             <div className="flex items-center bg-surface-900 p-1 rounded-xl border border-slate-800 mr-1">
               <button
                 type="button"
@@ -1578,6 +1649,23 @@ export default function App() {
               >
                 <LayoutDashboard className="w-3.5 h-3.5" />
                 {generalSettings.navDashboardLabel || 'Dashboard'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('liveview')}
+                className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                  activeTab === 'liveview'
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Video className="w-3.5 h-3.5" />
+                {generalSettings.navLiveViewLabel || 'Live View'}
+                {openLiveCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none bg-cyan-500/25 text-cyan-200">
+                    {openLiveCount}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -1885,8 +1973,8 @@ export default function App() {
           />
         )}
 
-        {/* Dashboard View (kept mounted via CSS hidden when on Alerts/Settings tab so background AI detection NEVER stops!) */}
-        <div className={activeTab === 'dashboard' ? 'space-y-5' : 'hidden'}>
+        {/* Dashboard View: Overview KPI, Per-Room Summary, Real-Time Chart & Activity Log */}
+        <div className={activeTab === 'dashboard' && !videoWallActive ? 'space-y-5' : 'hidden'}>
         {/* KPI Summary Cards */}
         <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4 flex items-center justify-between">
@@ -1976,7 +2064,7 @@ export default function App() {
 
         {/* Dedicated Per-Room & Per-Floor Occupancy Summary */}
         <RoomOccupancySummary
-          rooms={filteredRooms}
+          rooms={orderedRooms}
           telemetryMap={telemetryMap}
           history={history}
           selectedRoomId={selectedChartRoomId}
@@ -1998,7 +2086,64 @@ export default function App() {
           onReorderRooms={handleReorderRooms}
         />
 
+        {/* Analytics Charts (Building + Per Room) */}
+        <OccupancyChart
+          history={history}
+          rooms={rooms}
+          telemetryMap={telemetryMap}
+          selectedRoomId={selectedChartRoomId}
+          generalSettings={generalSettings}
+          onSelectRoom={setSelectedChartRoomId}
+        />
+
+        {/* Live Activity & Alert Log */}
+        <section className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="text-sm font-semibold text-slate-100">
+              {generalSettings.activityLogTitle || 'Log Aktivitas & Peringatan Okupansi'}
+            </h3>
+            <span className="text-xs text-slate-500">{events.length} catatan terbaru</span>
+          </div>
+
+          {events.length === 0 ? (
+            <p className="text-xs text-slate-500 py-4 text-center">
+              Menunggu aktivitas kamera & deteksi orang...
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-800/70 max-h-52 overflow-y-auto pr-1">
+              {events.map((ev) => (
+                <div key={ev.id} className="py-2 flex items-start justify-between gap-3 text-xs">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <span
+                      className={`mt-1 w-2 h-2 rounded-full shrink-0 ${
+                        ev.type === 'alert'
+                          ? 'bg-rose-500'
+                          : ev.type === 'system'
+                          ? 'bg-cyan-400'
+                          : ev.type === 'camera'
+                          ? 'bg-violet-400'
+                          : 'bg-emerald-400'
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <span className="font-semibold text-slate-200 mr-2">{ev.roomName}</span>
+                      <span className="text-slate-400">{ev.message}</span>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-500 shrink-0">
+                    {new Date(ev.timestamp).toLocaleTimeString('id-ID')}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+        </div>
+
+        {/* Dedicated Live View Tab (ALWAYS kept mounted in DOM so background AI detection & Restricted Area alerts NEVER pause when viewing other tabs!) */}
+        <div className={activeTab === 'liveview' || videoWallActive ? 'space-y-5' : 'hidden'}>
         {/* Controls & Human Similarity Sensitivity Panel */}
+        {!videoWallActive && (
         <section className="bg-surface-900/85 border border-slate-800 rounded-2xl p-4 space-y-3.5">
           {/* Row 1: Search, Floor Filter, Interval, Box toggles */}
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2221,9 +2366,11 @@ export default function App() {
             </div>
           </div>
         </section>
+        )}
 
-        {/* Live Camera Grid per Room (with Drag & Drop + Configurable Window Count) */}
+        {/* Live Camera Grid per Room (with Drag & Drop, Double-Click Fullscreen, & All-Cameras Video Wall) */}
         <section className="space-y-3">
+          {!videoWallActive && (
           <div className="bg-surface-900/80 border border-slate-800 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
@@ -2236,7 +2383,7 @@ export default function App() {
               </h2>
               <p className="text-[11px] text-slate-400 flex items-center gap-1 mt-0.5">
                 <GripVertical className="w-3 h-3 text-slate-500" />
-                Seret kartu untuk mengubah urutan jendela · Klik tombol <strong className="text-slate-300">Zona</strong> untuk membatasi area deteksi (ROI)
+                Seret kartu untuk ubah urutan · <strong className="text-slate-300">Klik 2x</strong> pada video untuk Full Screen · Klik <strong className="text-slate-300">Zona</strong> untuk atur/disable ROI
               </p>
             </div>
 
@@ -2344,8 +2491,22 @@ export default function App() {
                   Buka Live ({visibleRoomIdSet.size})
                 </button>
               )}
+
+              {/* All-Cameras Full Screen Video Wall Mode */}
+              {filteredRooms.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleEnterVideoWall()}
+                  title="Tampilkan seluruh kamera memenuhi layar penuh (Video Wall)"
+                  className="px-3 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 shadow-lg shadow-cyan-950/40 transition"
+                >
+                  <Maximize className="w-3.5 h-3.5" />
+                  Semua Kamera Full Screen
+                </button>
+              )}
             </div>
           </div>
+          )}
 
           {filteredRooms.length === 0 ? (
             <div className="bg-surface-900/80 border border-dashed border-slate-700 rounded-2xl p-10 text-center">
@@ -2363,106 +2524,179 @@ export default function App() {
                 + Tambah Ruangan
               </button>
             </div>
-          ) : (
-            <div className={`grid ${gridColsClass} gap-4`}>
-              {/* Render ALL rooms in the current user's personal order so background AI detection & Restricted Area alerts keep running across pages/filters, while hiding off-page/filtered tiles cleanly via CSS */}
-              {orderedRooms.map((room) => {
-                const isVisible = visibleRoomIdSet.has(room.id);
-                return (
-                  <div
-                    key={room.id}
-                    id={`room-card-${room.id}`}
-                    className={isVisible ? '' : 'hidden'}
-                  >
-                    <CameraFeedCard
-                      room={room}
-                      telemetry={telemetryMap[room.id]}
-                      minConfidence={minConfidence}
-                      detectionIntervalMs={detectionIntervalMs}
-                      stabilizationLevel={stabilizationLevel}
-                      modelBase={modelBase}
-                      restrictedModelBase={restrictedModelBase}
-                      showBoxes={showBoxes}
-                      showBelowThreshold={showBelowThreshold}
-                      liveViewOpen={Boolean(openLiveViewIds[room.id])}
-                      compactHeader={visibleRoomIdSet.size > 3}
-                      generalSettings={generalSettings}
-                      modelReady={detectorStatus.state === 'ready'}
-                      isDragging={draggedRoomId === room.id}
-                      isDropTarget={dropTargetRoomId === room.id && draggedRoomId !== room.id}
-                      onDragStartCard={handleDragStartCard}
-                      onDragOverCard={handleDragOverCard}
-                      onDropCard={handleDropCard}
-                      onDragEndCard={handleDragEndCard}
-                      onUpdateZone={handleUpdateZone}
-                      onToggleMotion={handleToggleMotion}
-                      onTelemetry={handleTelemetry}
-                      onIntrusionAlert={handleIntrusionAlert}
-                      onToggleLiveView={handleToggleLiveView}
-                      onQuickSourceChange={handleQuickSourceChange}
-                      onToggleEnabled={handleToggleEnabled}
-                      onEdit={handleEditRoomClick}
-                      onDelete={handleDeleteRoom}
-                      onInspect={handleInspectRoomClick}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
+          ) : (() => {
+            const wallFilteredSet = new Set(filteredRooms.map((r) => r.id));
+            const wallCount = videoWallFocusRoomId ? 1 : Math.max(1, filteredRooms.length);
+            const wallCols =
+              wallCount <= 1
+                ? 1
+                : wallCount <= 2
+                ? 2
+                : wallCount <= 4
+                ? 2
+                : wallCount <= 6
+                ? 3
+                : wallCount <= 9
+                ? 3
+                : wallCount <= 12
+                ? 4
+                : wallCount <= 16
+                ? 4
+                : Math.ceil(Math.sqrt(wallCount));
+            const wallRows = Math.max(1, Math.ceil(wallCount / wallCols));
 
-        {/* Analytics Charts (Building + Per Room) */}
-        <OccupancyChart
-          history={history}
-          rooms={rooms}
-          telemetryMap={telemetryMap}
-          selectedRoomId={selectedChartRoomId}
-          generalSettings={generalSettings}
-          onSelectRoom={setSelectedChartRoomId}
-        />
+            return (
+              <div
+                ref={videoWallContainerRef}
+                className={
+                  videoWallActive
+                    ? 'fixed inset-0 z-50 w-screen h-screen bg-black flex flex-col overflow-hidden'
+                    : ''
+                }
+              >
+                {/* Slim Video Wall Top Control Bar */}
+                {videoWallActive && (
+                  <div className="theme-keep-dark shrink-0 px-3 py-1.5 bg-surface-950/95 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <BrandLogo settings={generalSettings} size="sm" />
+                      <span className="font-bold text-white truncate">
+                        {generalSettings.appTitle || DEFAULT_GENERAL_SETTINGS.appTitle}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/35 text-cyan-300 text-[11px] font-semibold">
+                        {videoWallFocusRoomId
+                          ? 'Mode Fokus 1 Kamera'
+                          : `Semua Kamera (${filteredRooms.length} · ${wallCols}×${wallRows})`}
+                      </span>
+                      <span className="hidden sm:inline-flex items-center gap-1 text-[11px] text-slate-300">
+                        <Users className="w-3.5 h-3.5 text-cyan-400" />
+                        Total: <strong className="text-white">{metrics.totalPersons}</strong>{' '}
+                        {generalSettings.unitPersonLabel || 'orang'}
+                      </span>
+                      {activeIntrusionRooms.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setVideoWallFocusRoomId(activeIntrusionRooms[0].id)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-600 text-white text-[11px] font-bold animate-pulse"
+                        >
+                          <ShieldAlert className="w-3.5 h-3.5" />
+                          INTRUSI: {activeIntrusionRooms[0].name}
+                        </button>
+                      )}
+                    </div>
 
-        {/* Live Activity & Alert Log */}
-        <section className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4">
-          <div className="flex items-center justify-between mb-3">
-            <h3 className="text-sm font-semibold text-slate-100">
-              {generalSettings.activityLogTitle || 'Log Aktivitas & Peringatan Okupansi'}
-            </h3>
-            <span className="text-xs text-slate-500">{events.length} catatan terbaru</span>
-          </div>
-
-          {events.length === 0 ? (
-            <p className="text-xs text-slate-500 py-4 text-center">
-              Menunggu aktivitas kamera & deteksi orang...
-            </p>
-          ) : (
-            <div className="divide-y divide-slate-800/70 max-h-52 overflow-y-auto pr-1">
-              {events.map((ev) => (
-                <div key={ev.id} className="py-2 flex items-start justify-between gap-3 text-xs">
-                  <div className="flex items-start gap-2.5 min-w-0">
-                    <span
-                      className={`mt-1 w-2 h-2 rounded-full shrink-0 ${
-                        ev.type === 'alert'
-                          ? 'bg-rose-500'
-                          : ev.type === 'system'
-                          ? 'bg-cyan-400'
-                          : ev.type === 'camera'
-                          ? 'bg-violet-400'
-                          : 'bg-emerald-400'
-                      }`}
-                    />
-                    <div className="min-w-0">
-                      <span className="font-semibold text-slate-200 mr-2">{ev.roomName}</span>
-                      <span className="text-slate-400">{ev.message}</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="hidden md:inline text-[11px] text-slate-400">
+                        Klik 2x kamera untuk zoom · ESC keluar
+                      </span>
+                      {videoWallFocusRoomId && (
+                        <button
+                          type="button"
+                          onClick={() => setVideoWallFocusRoomId(null)}
+                          className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 text-[11px] font-semibold flex items-center gap-1"
+                        >
+                          <LayoutGrid className="w-3.5 h-3.5" />
+                          Tampilkan Semua ({filteredRooms.length})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setShowBoxes((v) => !v)}
+                        className={`px-2 py-1 rounded-lg border text-[11px] flex items-center gap-1 ${
+                          showBoxes
+                            ? 'bg-cyan-500/15 border-cyan-500/35 text-cyan-200'
+                            : 'bg-slate-900 border-slate-700 text-slate-400'
+                        }`}
+                      >
+                        {showBoxes ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                        Box
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleExitVideoWall()}
+                        className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/45 text-rose-200 text-[11px] font-semibold flex items-center gap-1"
+                      >
+                        <Minimize2 className="w-3.5 h-3.5" />
+                        Keluar Layar Penuh
+                      </button>
                     </div>
                   </div>
-                  <span className="text-[11px] font-mono text-slate-500 shrink-0">
-                    {new Date(ev.timestamp).toLocaleTimeString('id-ID')}
-                  </span>
+                )}
+
+                <div
+                  className={
+                    videoWallActive
+                      ? 'flex-1 min-h-0 w-full grid gap-1 p-1 bg-black'
+                      : `grid ${gridColsClass} gap-4`
+                  }
+                  style={
+                    videoWallActive
+                      ? {
+                          gridTemplateColumns: `repeat(${wallCols}, minmax(0, 1fr))`,
+                          gridTemplateRows: `repeat(${wallRows}, minmax(0, 1fr))`,
+                        }
+                      : undefined
+                  }
+                >
+                  {/* Render ALL rooms in the current user's personal order so background AI detection & Restricted Area alerts keep running across pages/tabs/video wall without ever reconnecting RTSP */}
+                  {orderedRooms.map((room) => {
+                    const isVisible = videoWallActive
+                      ? videoWallFocusRoomId
+                        ? room.id === videoWallFocusRoomId
+                        : wallFilteredSet.has(room.id)
+                      : visibleRoomIdSet.has(room.id);
+                    return (
+                      <div
+                        key={room.id}
+                        id={`room-card-${room.id}`}
+                        className={
+                          isVisible
+                            ? videoWallActive
+                              ? 'min-h-0 min-w-0 h-full w-full'
+                              : ''
+                            : 'hidden'
+                        }
+                      >
+                        <CameraFeedCard
+                          room={room}
+                          telemetry={telemetryMap[room.id]}
+                          minConfidence={minConfidence}
+                          detectionIntervalMs={detectionIntervalMs}
+                          stabilizationLevel={stabilizationLevel}
+                          modelBase={modelBase}
+                          restrictedModelBase={restrictedModelBase}
+                          showBoxes={showBoxes}
+                          showBelowThreshold={showBelowThreshold}
+                          liveViewOpen={videoWallActive ? true : Boolean(openLiveViewIds[room.id])}
+                          compactHeader={visibleRoomIdSet.size > 3}
+                          videoWallMode={videoWallActive}
+                          videoWallFocused={videoWallActive && videoWallFocusRoomId === room.id}
+                          onToggleVideoWallFocus={handleToggleVideoWallFocus}
+                          generalSettings={generalSettings}
+                          modelReady={detectorStatus.state === 'ready'}
+                          isDragging={draggedRoomId === room.id}
+                          isDropTarget={dropTargetRoomId === room.id && draggedRoomId !== room.id}
+                          onDragStartCard={handleDragStartCard}
+                          onDragOverCard={handleDragOverCard}
+                          onDropCard={handleDropCard}
+                          onDragEndCard={handleDragEndCard}
+                          onUpdateZone={handleUpdateZone}
+                          onToggleMotion={handleToggleMotion}
+                          onTelemetry={handleTelemetry}
+                          onIntrusionAlert={handleIntrusionAlert}
+                          onToggleLiveView={handleToggleLiveView}
+                          onQuickSourceChange={handleQuickSourceChange}
+                          onToggleEnabled={handleToggleEnabled}
+                          onEdit={handleEditRoomClick}
+                          onDelete={handleDeleteRoom}
+                          onInspect={handleInspectRoomClick}
+                        />
+                      </div>
+                    );
+                  })}
                 </div>
-              ))}
-            </div>
-          )}
+              </div>
+            );
+          })()}
         </section>
         </div>
       </main>

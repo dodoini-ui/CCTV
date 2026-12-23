@@ -5,6 +5,8 @@ import {
   Settings2,
   Trash2,
   Maximize2,
+  Maximize,
+  Minimize2,
   Pause,
   Play,
   RefreshCw,
@@ -57,6 +59,9 @@ interface CameraFeedCardProps {
   showBelowThreshold: boolean;
   liveViewOpen: boolean;
   compactHeader?: boolean;
+  videoWallMode?: boolean;
+  videoWallFocused?: boolean;
+  onToggleVideoWallFocus?: (roomId: string) => void;
   generalSettings?: GeneralSettings;
   modelReady: boolean;
   isDragging?: boolean;
@@ -459,6 +464,9 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   showBelowThreshold,
   liveViewOpen,
   compactHeader = false,
+  videoWallMode = false,
+  videoWallFocused = false,
+  onToggleVideoWallFocus,
   generalSettings,
   modelReady,
   isDragging = false,
@@ -483,6 +491,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   const rtspDisplayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const demoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveViewportRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const stabilizerRef = useRef<RoomOccupancyStabilizer>(new RoomOccupancyStabilizer());
   const motionDetectorRef = useRef<RoomMotionDetector>(new RoomMotionDetector());
@@ -494,7 +503,11 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   const [rtspNonce, setRtspNonce] = useState(0);
   const [editingZone, setEditingZone] = useState(false);
   const [zoneMenuOpen, setZoneMenuOpen] = useState(false);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isFallbackFullscreen, setIsFallbackFullscreen] = useState(false);
+  const [viewportResizeTick, setViewportResizeTick] = useState(0);
   const zoneMenuRef = useRef<HTMLDivElement | null>(null);
+  const isSingleFullscreen = isNativeFullscreen || isFallbackFullscreen;
 
   const count = telemetry?.personCount ?? 0;
   const ignoredCount = telemetry?.ignoredNonPersonCount ?? 0;
@@ -525,12 +538,92 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   const isMotionActive = room.enabled && restrictedArmed && motionEnabled && Boolean(telemetry?.motionDetected);
   const motionPercent = telemetry?.motionPercent ?? 0;
 
-  // Exit zone edit mode automatically if Live View closes
+  // Exit zone edit & single fullscreen automatically if Live View closes
   useEffect(() => {
     if (!liveViewOpen && editingZone) {
       setEditingZone(false);
     }
-  }, [liveViewOpen, editingZone]);
+    if (!liveViewOpen && isFallbackFullscreen) {
+      setIsFallbackFullscreen(false);
+    }
+  }, [liveViewOpen, editingZone, isFallbackFullscreen]);
+
+  // Track native Fullscreen API changes and ESC key for fallback fullscreen
+  useEffect(() => {
+    const onFsChange = () => {
+      const el = liveViewportRef.current;
+      const active = Boolean(el && document.fullscreenElement === el);
+      setIsNativeFullscreen(active);
+      setViewportResizeTick((t) => t + 1);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isFallbackFullscreen) {
+        setIsFallbackFullscreen(false);
+        setViewportResizeTick((t) => t + 1);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isFallbackFullscreen]);
+
+  // Re-scale person/zone overlay immediately whenever Live View container resizes (fullscreen / video wall)
+  useEffect(() => {
+    if (!liveViewOpen) return;
+    const el = liveViewportRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      setViewportResizeTick((t) => t + 1);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [liveViewOpen, videoWallMode, videoWallFocused, isSingleFullscreen]);
+
+  const handleToggleSingleFullscreen = useCallback(async () => {
+    if (videoWallMode && onToggleVideoWallFocus) {
+      onToggleVideoWallFocus(room.id);
+      return;
+    }
+    const el = liveViewportRef.current;
+    if (!el) return;
+
+    if (document.fullscreenElement === el) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        setIsNativeFullscreen(false);
+      }
+      return;
+    }
+    if (isFallbackFullscreen) {
+      setIsFallbackFullscreen(false);
+      setViewportResizeTick((t) => t + 1);
+      return;
+    }
+
+    if (typeof el.requestFullscreen === 'function') {
+      try {
+        await el.requestFullscreen();
+        return;
+      } catch {
+        // Fallback to full-viewport fixed overlay if browser blocks native fullscreen
+      }
+    }
+    setIsFallbackFullscreen(true);
+    setViewportResizeTick((t) => t + 1);
+  }, [videoWallMode, onToggleVideoWallFocus, room.id, isFallbackFullscreen]);
+
+  const handleViewportDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (editingZone) return;
+    // Ignore double clicks directly on buttons/controls inside the viewport
+    if ((e.target as HTMLElement)?.closest('button, select, input, a')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void handleToggleSingleFullscreen();
+  };
 
   // Close Zone dropdown menu on outside click or Escape
   useEffect(() => {
@@ -619,6 +712,9 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     room.detectionZone,
     editingZone,
     room.isRestrictedArea,
+    viewportResizeTick,
+    videoWallMode,
+    videoWallFocused,
   ]);
 
   // Trigger Restricted Area alert with cooldown + evidence snapshot
@@ -1474,9 +1570,9 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
 
   return (
     <div
-      draggable={!editingZone}
+      draggable={!editingZone && !videoWallMode && !isSingleFullscreen}
       onDragStart={(e) => {
-        if (editingZone) {
+        if (editingZone || videoWallMode || isSingleFullscreen) {
           e.preventDefault();
           return;
         }
@@ -1485,18 +1581,20 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
         onDragStartCard?.(room.id);
       }}
       onDragOver={(e) => {
-        if (editingZone) return;
+        if (editingZone || videoWallMode || isSingleFullscreen) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = 'move';
         onDragOverCard?.(room.id);
       }}
       onDrop={(e) => {
-        if (editingZone) return;
+        if (editingZone || videoWallMode || isSingleFullscreen) return;
         e.preventDefault();
         onDropCard?.(room.id);
       }}
       onDragEnd={() => onDragEndCard?.()}
-      className={`group flex flex-col bg-surface-900/95 border rounded-2xl transition ${
+      className={`group flex flex-col bg-surface-900/95 border transition ${
+        videoWallMode ? 'h-full w-full rounded-none overflow-hidden' : 'rounded-2xl'
+      } ${
         isDragging ? 'opacity-50 scale-[0.98]' : ''
       } ${
         isDropTarget
@@ -1510,7 +1608,8 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           : 'border-slate-800 hover:border-slate-700'
       }`}
     >
-      {/* Card Header (single clean row; action buttons switch to icon-only + hover tooltips when >3 windows are displayed) */}
+      {/* Card Header (hidden in All-Cameras Video Wall mode so feeds fill 100% of screen) */}
+      {!videoWallMode && (
       <div
         className={`${
           compactHeader ? 'px-2.5 py-2' : 'px-3.5 py-2.5'
@@ -1733,6 +1832,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           </CompactTip>
         </div>
       </div>
+      )}
 
       {/* Hidden Media Element for Webcam / Upload when Live View is CLOSED so background AI keeps decoding */}
       {!liveViewOpen && room.sourceType === 'webcam' && (
@@ -1852,7 +1952,24 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           )}
         </div>
       ) : (
-        <div className="relative aspect-video bg-black overflow-hidden select-none">
+        <div
+          ref={liveViewportRef}
+          onDoubleClick={handleViewportDoubleClick}
+          title={
+            editingZone
+              ? undefined
+              : isSingleFullscreen || videoWallFocused
+              ? 'Klik 2x untuk keluar Full Screen'
+              : 'Klik 2x untuk Full Screen'
+          }
+          className={`relative bg-black overflow-hidden select-none ${
+            isFallbackFullscreen
+              ? 'fixed inset-0 z-[70] w-screen h-screen'
+              : isNativeFullscreen || videoWallMode
+              ? 'w-full h-full flex-1'
+              : 'aspect-video cursor-zoom-in'
+          }`}
+        >
           {room.sourceType === 'demo' && (
             <canvas ref={demoCanvasRef} className="w-full h-full object-contain" />
           )}
@@ -2021,38 +2138,87 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
             </div>
           )}
 
+          {/* Camera Name & Status Overlay in Fullscreen or Video Wall Mode */}
+          {(isSingleFullscreen || videoWallMode) && !isIntrusionActive && !isMotionActive && (
+            <div className="theme-keep-dark absolute top-2.5 left-2.5 flex items-center gap-2 px-2.5 py-1 rounded-full bg-surface-950/85 border border-slate-700/80 backdrop-blur-sm max-w-[65%]">
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  !room.enabled
+                    ? 'bg-slate-500'
+                    : telemetry?.status === 'live'
+                    ? 'bg-emerald-400 animate-pulse'
+                    : telemetry?.status === 'error'
+                    ? 'bg-rose-500'
+                    : 'bg-amber-400'
+                }`}
+              />
+              <span className="text-xs font-semibold text-white truncate">{room.name}</span>
+              <span className="text-[10px] text-slate-400 hidden sm:inline shrink-0">
+                · {room.floor}
+              </span>
+            </div>
+          )}
+
           {/* Floating Person Count HUD (Top Right) */}
-          <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-950/85 border border-slate-700/80 backdrop-blur-sm">
+          <div className="theme-keep-dark absolute top-2.5 right-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-950/85 border border-slate-700/80 backdrop-blur-sm">
             <Users className="w-3.5 h-3.5 text-cyan-400" />
             <span className="text-xs font-bold text-white tabular-nums">{count}</span>
-            <span className="text-[10px] text-slate-400">{unitLabel}</span>
+            <span className="text-[10px] text-slate-400">
+              {videoWallMode ? `/ ${room.capacity}` : unitLabel}
+            </span>
           </div>
 
-          {/* Close Live View Floating Pill */}
-          <button
-            type="button"
-            onClick={() => onToggleLiveView(room.id)}
-            className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-surface-950/85 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-200 flex items-center gap-1"
-          >
-            <EyeOff className="w-3 h-3" />
-            Tutup Live View
-          </button>
-
-          {room.sourceType === 'upload' && uploadUrl && (
+          {/* Bottom-Left Controls */}
+          {!videoWallMode && !isSingleFullscreen && (
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-lg bg-surface-950/85 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-200 flex items-center gap-1"
+              onClick={() => onToggleLiveView(room.id)}
+              className="theme-keep-dark absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-surface-950/85 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-200 flex items-center gap-1"
             >
-              <Upload className="w-3 h-3" />
-              Ganti File
+              <EyeOff className="w-3 h-3" />
+              Tutup Live View
             </button>
           )}
+
+          {/* Bottom-Right Controls: Full Screen Toggle (also triggered by Double-Click) + Upload Change */}
+          <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1.5">
+            {room.sourceType === 'upload' && uploadUrl && !videoWallMode && (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="theme-keep-dark px-2.5 py-1 rounded-lg bg-surface-950/85 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-200 flex items-center gap-1"
+              >
+                <Upload className="w-3 h-3" />
+                Ganti File
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleToggleSingleFullscreen()}
+              title={
+                isSingleFullscreen || videoWallFocused
+                  ? 'Keluar Full Screen (atau klik 2x)'
+                  : 'Full Screen kamera ini (atau klik 2x)'
+              }
+              className={`theme-keep-dark px-2 py-1 rounded-lg bg-surface-950/85 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-200 flex items-center gap-1 transition ${
+                videoWallMode && !videoWallFocused ? 'opacity-0 group-hover:opacity-100' : ''
+              }`}
+            >
+              {isSingleFullscreen || videoWallFocused ? (
+                <>
+                  <Minimize2 className="w-3 h-3 text-cyan-400" />
+                  <span>{videoWallFocused ? 'Kembali Semua Kamera' : 'Keluar Full Screen'}</span>
+                </>
+              ) : (
+                <Maximize className="w-3 h-3 text-cyan-400" />
+              )}
+            </button>
+          </div>
         </div>
       )}
 
       {/* Interactive Zone Controls Strip when editing ROI */}
-      {liveViewOpen && editingZone && (
+      {!videoWallMode && liveViewOpen && editingZone && (
         <div className="px-3.5 py-2.5 bg-surface-950 border-t border-b border-cyan-500/30 flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-cyan-300 font-semibold mr-1">Preset Zona:</span>
@@ -2096,7 +2262,8 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
         className="hidden"
       />
 
-      {/* Card Footer Telemetry */}
+      {/* Card Footer Telemetry (hidden in Video Wall mode for 100% full-screen video tiles) */}
+      {!videoWallMode && (
       <div className="p-3.5 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-baseline gap-2">
@@ -2177,6 +2344,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 };

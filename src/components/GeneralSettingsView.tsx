@@ -721,8 +721,9 @@ export const GeneralSettingsView: React.FC<GeneralSettingsViewProps> = ({
           {(
             [
               { key: 'navDashboardLabel', label: 'Menu Tab 1 (Dashboard)' },
-              { key: 'navAlertsLabel', label: 'Menu Tab 2 (Peringatan)' },
-              { key: 'navSettingsLabel', label: 'Menu Tab 3 (General Setting)' },
+              { key: 'navLiveViewLabel', label: 'Menu Tab 2 (Live View)' },
+              { key: 'navAlertsLabel', label: 'Menu Tab 3 (Peringatan)' },
+              { key: 'navSettingsLabel', label: 'Menu Tab 4 (General Setting)' },
               { key: 'kpiTotalPersonsLabel', label: 'Kartu KPI 1 (Total Orang)' },
               { key: 'kpiBuildingOccupancyLabel', label: 'Kartu KPI 2 (Okupansi Gedung)' },
               { key: 'kpiActiveCamerasLabel', label: 'Kartu KPI 3 (Kamera Aktif)' },

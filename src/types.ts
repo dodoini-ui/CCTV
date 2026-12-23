@@ -185,6 +185,7 @@ export interface GeneralSettings {
 
   // Navigation menu labels
   navDashboardLabel: string;
+  navLiveViewLabel?: string;
   navAlertsLabel: string;
   navSettingsLabel: string;
 
