@@ -12,7 +12,14 @@ import {
   Settings2,
   GripVertical,
 } from 'lucide-react';
-import type { GeneralSettings, OccupancyHistoryPoint, RoomConfig, RoomTelemetry } from '../types';
+import type {
+  GeneralSettings,
+  OccupancyHistoryPoint,
+  RoomConfig,
+  RoomTelemetry,
+  SummarySortDir,
+  SummarySortKey,
+} from '../types';
 import { getOccupancyLevel } from '../data/defaultRooms';
 
 interface RoomOccupancySummaryProps {
@@ -21,23 +28,22 @@ interface RoomOccupancySummaryProps {
   history: OccupancyHistoryPoint[];
   selectedRoomId: string | null;
   generalSettings: GeneralSettings;
+  viewMode?: 'cards' | 'table';
+  sortBy?: SummarySortKey;
+  sortDir?: SummarySortDir;
+  onChangeSummaryPrefs?: (next: {
+    viewMode: 'cards' | 'table';
+    sortBy: SummarySortKey;
+    sortDir: SummarySortDir;
+  }) => void;
   onSelectRoom: (roomId: string | null) => void;
   onInspectRoom: (room: RoomConfig) => void;
   onEditRoom: (room: RoomConfig) => void;
   onReorderRooms: (orderedVisibleIds: string[]) => void;
 }
 
-type SortKey =
-  | 'custom'
-  | 'name'
-  | 'floor'
-  | 'count'
-  | 'capacity'
-  | 'remaining'
-  | 'percent'
-  | 'peak'
-  | 'status';
-type SortDir = 'asc' | 'desc';
+type SortKey = SummarySortKey;
+type SortDir = SummarySortDir;
 
 const SUMMARY_PREF_KEY = 'roomsight_summary_pref_v1';
 
@@ -86,15 +92,35 @@ export const RoomOccupancySummary: React.FC<RoomOccupancySummaryProps> = ({
   history,
   selectedRoomId,
   generalSettings,
+  viewMode: controlledViewMode,
+  sortBy: controlledSortBy,
+  sortDir: controlledSortDir,
+  onChangeSummaryPrefs,
   onSelectRoom,
   onInspectRoom,
   onEditRoom,
   onReorderRooms,
 }) => {
   const initialPref = useMemo(loadSummaryPrefs, []);
-  const [viewMode, setViewMode] = useState<'cards' | 'table'>(initialPref.viewMode);
-  const [sortBy, setSortBy] = useState<SortKey>(initialPref.sortBy);
-  const [sortDir, setSortDir] = useState<SortDir>(initialPref.sortDir);
+  const [localViewMode, setLocalViewMode] = useState<'cards' | 'table'>(initialPref.viewMode);
+  const [localSortBy, setLocalSortBy] = useState<SortKey>(initialPref.sortBy);
+  const [localSortDir, setLocalSortDir] = useState<SortDir>(initialPref.sortDir);
+
+  const viewMode = controlledViewMode ?? localViewMode;
+  const sortBy = controlledSortBy ?? localSortBy;
+  const sortDir = controlledSortDir ?? localSortDir;
+
+  const updateSummaryPrefs = (next: Partial<{ viewMode: 'cards' | 'table'; sortBy: SortKey; sortDir: SortDir }>) => {
+    const merged = {
+      viewMode: next.viewMode ?? viewMode,
+      sortBy: next.sortBy ?? sortBy,
+      sortDir: next.sortDir ?? sortDir,
+    };
+    setLocalViewMode(merged.viewMode);
+    setLocalSortBy(merged.sortBy);
+    setLocalSortDir(merged.sortDir);
+    onChangeSummaryPrefs?.(merged);
+  };
 
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
@@ -195,11 +221,13 @@ export const RoomOccupancySummary: React.FC<RoomOccupancySummaryProps> = ({
 
   const handleHeaderSort = (key: Exclude<SortKey, 'custom'>) => {
     if (sortBy === key) {
-      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+      updateSummaryPrefs({ sortDir: sortDir === 'asc' ? 'desc' : 'asc' });
     } else {
-      setSortBy(key);
       // Sensible default direction: text A-Z ascending, numeric metrics highest-first descending
-      setSortDir(key === 'name' || key === 'floor' ? 'asc' : 'desc');
+      updateSummaryPrefs({
+        sortBy: key,
+        sortDir: key === 'name' || key === 'floor' ? 'asc' : 'desc',
+      });
     }
   };
 
@@ -218,7 +246,7 @@ export const RoomOccupancySummary: React.FC<RoomOccupancySummaryProps> = ({
       const nextOrder = [...currentOrder];
       const [moved] = nextOrder.splice(fromIdx, 1);
       nextOrder.splice(toIdx, 0, moved);
-      setSortBy('custom');
+      updateSummaryPrefs({ sortBy: 'custom' });
       onReorderRooms(nextOrder);
     }
     setDraggedId(null);
@@ -270,9 +298,13 @@ export const RoomOccupancySummary: React.FC<RoomOccupancySummaryProps> = ({
               value={sortBy}
               onChange={(e) => {
                 const nextKey = e.target.value as SortKey;
-                setSortBy(nextKey);
-                if (nextKey === 'name' || nextKey === 'floor') setSortDir('asc');
-                else if (nextKey !== 'custom') setSortDir('desc');
+                const nextDir: SortDir =
+                  nextKey === 'name' || nextKey === 'floor'
+                    ? 'asc'
+                    : nextKey !== 'custom'
+                    ? 'desc'
+                    : sortDir;
+                updateSummaryPrefs({ sortBy: nextKey, sortDir: nextDir });
               }}
               className="bg-transparent text-slate-200 text-xs focus:outline-none"
             >
@@ -290,7 +322,7 @@ export const RoomOccupancySummary: React.FC<RoomOccupancySummaryProps> = ({
             {sortBy !== 'custom' && (
               <button
                 type="button"
-                onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                onClick={() => updateSummaryPrefs({ sortDir: sortDir === 'asc' ? 'desc' : 'asc' })}
                 title={sortDir === 'asc' ? 'Urutan naik (klik untuk balik)' : 'Urutan turun (klik untuk balik)'}
                 className="p-0.5 rounded hover:bg-slate-800 text-cyan-400"
               >
@@ -303,7 +335,7 @@ export const RoomOccupancySummary: React.FC<RoomOccupancySummaryProps> = ({
           <div className="flex items-center bg-surface-950 p-1 rounded-xl border border-slate-800">
             <button
               type="button"
-              onClick={() => setViewMode('cards')}
+              onClick={() => updateSummaryPrefs({ viewMode: 'cards' })}
               className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition ${
                 viewMode === 'cards'
                   ? 'bg-cyan-500/20 text-cyan-300'
@@ -315,7 +347,7 @@ export const RoomOccupancySummary: React.FC<RoomOccupancySummaryProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setViewMode('table')}
+              onClick={() => updateSummaryPrefs({ viewMode: 'table' })}
               className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition ${
                 viewMode === 'table'
                   ? 'bg-cyan-500/20 text-cyan-300'

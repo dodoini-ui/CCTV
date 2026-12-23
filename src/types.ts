@@ -220,3 +220,46 @@ export interface GeneralSettings {
   cyberBgBlur: number; // 0 to 12 px
   cyberScanlines: boolean;
 }
+
+export type SummarySortKey =
+  | 'custom'
+  | 'name'
+  | 'floor'
+  | 'count'
+  | 'capacity'
+  | 'remaining'
+  | 'percent'
+  | 'peak'
+  | 'status';
+
+export type SummarySortDir = 'asc' | 'desc';
+
+export interface GlobalSensitivityConfig {
+  minConfidence: number;
+  showBelowThreshold: boolean;
+  stabilizationLevel: StabilizationLevel;
+  modelBase: DetectorModelBase;
+  restrictedModelBase: DetectorModelBase;
+  detectionIntervalMs?: number;
+}
+
+export interface GlobalServerConfig {
+  rooms: RoomConfig[];
+  sensitivity: GlobalSensitivityConfig | null;
+  generalSettings: GeneralSettings | null;
+  alertReportSettings: AlertReportSettings | null;
+  updatedAt?: number;
+  updatedBy?: string;
+}
+
+export interface UserLayoutPreferences {
+  theme: AppTheme;
+  windowCount: number; // 0 = Semua, or 1, 2, 4, 6, 9, 12
+  gridCols: 1 | 2 | 3 | 4;
+  roomOrder: string[];
+  summaryViewMode: 'cards' | 'table';
+  summarySortBy: SummarySortKey;
+  summarySortDir: SummarySortDir;
+  showBoxes: boolean;
+  updatedAt?: number;
+}

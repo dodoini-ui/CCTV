@@ -46,10 +46,13 @@ import type {
   RoomTelemetry,
   RtspHealth,
   StabilizationLevel,
+  SummarySortDir,
+  SummarySortKey,
 } from './types';
 import { DEFAULT_ROOMS, getOccupancyLevel, isRestrictedScheduleActive } from './data/defaultRooms';
 import {
   ALERT_REPORT_STORAGE_KEY,
+  DEFAULT_ALERT_REPORT_SETTINGS,
   DEFAULT_GENERAL_SETTINGS,
   GENERAL_SETTINGS_STORAGE_KEY,
   hexToRgbTriplet,
@@ -65,6 +68,13 @@ import {
   type DispatchChannel,
 } from './services/reportDispatcher';
 import { fetchCurrentUser, logoutApi } from './services/authApi';
+import {
+  fetchGlobalConfigApi,
+  fetchPublicBrandingApi,
+  fetchUserPreferencesApi,
+  saveGlobalConfigApi,
+  saveUserPreferencesApi,
+} from './services/configApi';
 import { CameraFeedCard } from './components/CameraFeedCard';
 import { OccupancyChart } from './components/OccupancyChart';
 import { RoomOccupancySummary } from './components/RoomOccupancySummary';
@@ -218,6 +228,10 @@ export default function App() {
   const savedGrid = useMemo(loadSavedGridLayout, []);
   const [windowCount, setWindowCount] = useState<number>(savedGrid.windowCount);
   const [gridCols, setGridCols] = useState<1 | 2 | 3 | 4>(savedGrid.gridCols);
+  const [roomOrder, setRoomOrder] = useState<string[]>([]);
+  const [summaryViewMode, setSummaryViewMode] = useState<'cards' | 'table'>('cards');
+  const [summarySortBy, setSummarySortBy] = useState<SummarySortKey>('custom');
+  const [summarySortDir, setSummarySortDir] = useState<SummarySortDir>('desc');
   const [cameraPage, setCameraPage] = useState<number>(1);
   const [draggedRoomId, setDraggedRoomId] = useState<string | null>(null);
   const [dropTargetRoomId, setDropTargetRoomId] = useState<string | null>(null);
@@ -261,6 +275,7 @@ export default function App() {
   const prevOverCapRef = useRef<Record<string, boolean>>({});
   const roomsRef = useRef(rooms);
   roomsRef.current = rooms;
+  const orderedRoomsRef = useRef<RoomConfig[]>(rooms);
   const telemetryRef = useRef(telemetryMap);
   telemetryRef.current = telemetryMap;
   const globalAlarmMutedRef = useRef(globalAlarmMuted);
@@ -268,9 +283,19 @@ export default function App() {
   const alertReportSettingsRef = useRef(alertReportSettings);
   alertReportSettingsRef.current = alertReportSettings;
 
-  // Check existing login session on startup
+  // Server sync guards (Global Config on Server + Per-Profile Layout Preferences)
+  const serverHydratedRef = useRef<boolean>(false);
+  const isApplyingServerRef = useRef<boolean>(false);
+  const pendingGlobalSaveRef = useRef<boolean>(false);
+  const lastGlobalUpdatedAtRef = useRef<number>(0);
+
+  // Check existing login session & public branding on startup
   useEffect(() => {
     let mounted = true;
+    fetchPublicBrandingApi().then((branding) => {
+      if (!mounted || !branding) return;
+      setGeneralSettings((prev) => ({ ...prev, ...branding }));
+    });
     fetchCurrentUser()
       .then((user) => {
         if (!mounted) return;
@@ -287,11 +312,258 @@ export default function App() {
     };
   }, []);
 
+  // Hydrate Global Server Config + Per-User Profile Layout whenever a user logs in
+  useEffect(() => {
+    if (!currentUser) {
+      serverHydratedRef.current = false;
+      isApplyingServerRef.current = false;
+      lastGlobalUpdatedAtRef.current = 0;
+      return;
+    }
+
+    let cancelled = false;
+    serverHydratedRef.current = false;
+
+    const hydrateFromServer = async () => {
+      const [globalRes, prefsRes] = await Promise.all([
+        fetchGlobalConfigApi(),
+        fetchUserPreferencesApi(),
+      ]);
+      if (cancelled) return;
+
+      isApplyingServerRef.current = true;
+
+      // 1. Global Server Config (rooms, sensitivity, generalSettings, WA/Telegram)
+      if (globalRes.ok && globalRes.config) {
+        const cfg = globalRes.config;
+        if (Array.isArray(cfg.rooms) && cfg.rooms.length > 0) {
+          setRooms(cfg.rooms);
+        }
+        if (cfg.sensitivity && typeof cfg.sensitivity === 'object') {
+          const s = cfg.sensitivity;
+          if (typeof s.minConfidence === 'number') setMinConfidence(s.minConfidence);
+          if (typeof s.showBelowThreshold === 'boolean') setShowBelowThreshold(s.showBelowThreshold);
+          if (
+            s.stabilizationLevel === 'off' ||
+            s.stabilizationLevel === 'light' ||
+            s.stabilizationLevel === 'balanced' ||
+            s.stabilizationLevel === 'strong'
+          ) {
+            setStabilizationLevel(s.stabilizationLevel);
+          }
+          if (s.modelBase === 'mobilenet_v2' || s.modelBase === 'lite_mobilenet_v2') {
+            setModelBase(s.modelBase);
+          }
+          if (
+            s.restrictedModelBase === 'mobilenet_v2' ||
+            s.restrictedModelBase === 'lite_mobilenet_v2'
+          ) {
+            setRestrictedModelBase(s.restrictedModelBase);
+          }
+          if (typeof s.detectionIntervalMs === 'number') {
+            setDetectionIntervalMs(s.detectionIntervalMs);
+          }
+        }
+        if (cfg.generalSettings && typeof cfg.generalSettings === 'object') {
+          setGeneralSettings({ ...DEFAULT_GENERAL_SETTINGS, ...cfg.generalSettings });
+        }
+        if (cfg.alertReportSettings && typeof cfg.alertReportSettings === 'object') {
+          setAlertReportSettings({ ...DEFAULT_ALERT_REPORT_SETTINGS, ...cfg.alertReportSettings });
+        }
+        lastGlobalUpdatedAtRef.current = cfg.updatedAt || Date.now();
+      } else if (globalRes.ok && !globalRes.config && currentUser.role !== 'viewer') {
+        // First-time migration: seed global server config from current browser state
+        const seeded = await saveGlobalConfigApi({
+          rooms: roomsRef.current,
+          sensitivity: {
+            minConfidence,
+            showBelowThreshold,
+            stabilizationLevel,
+            modelBase,
+            restrictedModelBase,
+            detectionIntervalMs,
+          },
+          generalSettings,
+          alertReportSettings: alertReportSettingsRef.current,
+        });
+        if (!cancelled && seeded.ok && seeded.config?.updatedAt) {
+          lastGlobalUpdatedAtRef.current = seeded.config.updatedAt;
+        }
+      }
+
+      // 2. Per-Profile Layout Preferences (theme, grid, windowCount, drag-and-drop roomOrder, summary view/sort)
+      if (prefsRes.ok && prefsRes.prefs) {
+        const p = prefsRes.prefs;
+        if (p.theme === 'light' || p.theme === 'dark' || p.theme === 'cyberpunk') {
+          setTheme(p.theme);
+        }
+        if ([0, 1, 2, 4, 6, 9, 12].includes(p.windowCount)) {
+          setWindowCount(p.windowCount);
+        }
+        if (p.gridCols === 1 || p.gridCols === 2 || p.gridCols === 3 || p.gridCols === 4) {
+          setGridCols(p.gridCols);
+        }
+        if (Array.isArray(p.roomOrder)) {
+          setRoomOrder(p.roomOrder);
+        }
+        if (p.summaryViewMode === 'cards' || p.summaryViewMode === 'table') {
+          setSummaryViewMode(p.summaryViewMode);
+        }
+        if (p.summarySortBy) {
+          setSummarySortBy(p.summarySortBy);
+        }
+        if (p.summarySortDir === 'asc' || p.summarySortDir === 'desc') {
+          setSummarySortDir(p.summarySortDir);
+        }
+        if (typeof p.showBoxes === 'boolean') {
+          setShowBoxes(p.showBoxes);
+        }
+      } else if (prefsRes.ok && !prefsRes.prefs) {
+        // Brand-new profile: initialize with clean default order and save to this user's profile
+        setRoomOrder([]);
+        saveUserPreferencesApi({
+          theme,
+          windowCount,
+          gridCols,
+          roomOrder: [],
+          summaryViewMode,
+          summarySortBy,
+          summarySortDir,
+          showBoxes,
+        }).catch(() => undefined);
+      }
+
+      setTimeout(() => {
+        if (cancelled) return;
+        isApplyingServerRef.current = false;
+        serverHydratedRef.current = true;
+      }, 50);
+    };
+
+    hydrateFromServer();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id]);
+
+  // Periodically check for global config updates made by another admin/operator (every 15s)
+  useEffect(() => {
+    if (!currentUser) return;
+    const timer = setInterval(async () => {
+      if (!serverHydratedRef.current || pendingGlobalSaveRef.current || isApplyingServerRef.current) {
+        return;
+      }
+      const res = await fetchGlobalConfigApi();
+      if (!res.ok || !res.config?.updatedAt) return;
+      if (res.config.updatedAt <= lastGlobalUpdatedAtRef.current) return;
+
+      isApplyingServerRef.current = true;
+      lastGlobalUpdatedAtRef.current = res.config.updatedAt;
+      const cfg = res.config;
+      if (Array.isArray(cfg.rooms) && cfg.rooms.length > 0) setRooms(cfg.rooms);
+      if (cfg.sensitivity) {
+        const s = cfg.sensitivity;
+        if (typeof s.minConfidence === 'number') setMinConfidence(s.minConfidence);
+        if (typeof s.showBelowThreshold === 'boolean') setShowBelowThreshold(s.showBelowThreshold);
+        if (s.stabilizationLevel) setStabilizationLevel(s.stabilizationLevel);
+        if (s.modelBase) setModelBase(s.modelBase);
+        if (s.restrictedModelBase) setRestrictedModelBase(s.restrictedModelBase);
+        if (typeof s.detectionIntervalMs === 'number') setDetectionIntervalMs(s.detectionIntervalMs);
+      }
+      if (cfg.generalSettings) {
+        setGeneralSettings({ ...DEFAULT_GENERAL_SETTINGS, ...cfg.generalSettings });
+      }
+      if (cfg.alertReportSettings) {
+        setAlertReportSettings({ ...DEFAULT_ALERT_REPORT_SETTINGS, ...cfg.alertReportSettings });
+      }
+      setTimeout(() => {
+        isApplyingServerRef.current = false;
+      }, 50);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [currentUser]);
+
+  // Debounced auto-save of GLOBAL config to server (admin & operator only)
+  useEffect(() => {
+    if (!currentUser || currentUser.role === 'viewer') return;
+    if (!serverHydratedRef.current || isApplyingServerRef.current) return;
+
+    pendingGlobalSaveRef.current = true;
+    const timer = setTimeout(async () => {
+      const res = await saveGlobalConfigApi({
+        rooms,
+        sensitivity: {
+          minConfidence,
+          showBelowThreshold,
+          stabilizationLevel,
+          modelBase,
+          restrictedModelBase,
+          detectionIntervalMs,
+        },
+        generalSettings,
+        alertReportSettings,
+      });
+      if (res.ok && res.config?.updatedAt) {
+        lastGlobalUpdatedAtRef.current = res.config.updatedAt;
+      }
+      pendingGlobalSaveRef.current = false;
+    }, 450);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [
+    currentUser,
+    rooms,
+    minConfidence,
+    showBelowThreshold,
+    stabilizationLevel,
+    modelBase,
+    restrictedModelBase,
+    detectionIntervalMs,
+    generalSettings,
+    alertReportSettings,
+  ]);
+
+  // Debounced auto-save of PER-PROFILE layout preferences to server (all logged-in roles)
+  useEffect(() => {
+    if (!currentUser) return;
+    if (!serverHydratedRef.current || isApplyingServerRef.current) return;
+
+    const timer = setTimeout(() => {
+      saveUserPreferencesApi({
+        theme,
+        windowCount,
+        gridCols,
+        roomOrder,
+        summaryViewMode,
+        summarySortBy,
+        summarySortDir,
+        showBoxes,
+      }).catch(() => undefined);
+    }, 350);
+
+    return () => clearTimeout(timer);
+  }, [
+    currentUser,
+    theme,
+    windowCount,
+    gridCols,
+    roomOrder,
+    summaryViewMode,
+    summarySortBy,
+    summarySortDir,
+    showBoxes,
+  ]);
+
   const handleLogout = async () => {
+    serverHydratedRef.current = false;
     await logoutApi();
     setCurrentUser(null);
     setActiveTab('dashboard');
     setOpenLiveViewIds({});
+    setRoomOrder([]);
   };
 
   // Save rooms to localStorage
@@ -653,20 +925,40 @@ export default function App() {
     return { totalPersons, totalCapacity, activeCameras, alertRooms, overallPercent, totalIgnored };
   }, [rooms, telemetryMap]);
 
+  // Apply current user's personal drag-and-drop room ordering without mutating global server order
+  const orderedRooms = useMemo(() => {
+    if (!roomOrder.length) return rooms;
+    const byId = new Map(rooms.map((r) => [r.id, r]));
+    const seen = new Set<string>();
+    const ordered: RoomConfig[] = [];
+    for (const id of roomOrder) {
+      const r = byId.get(id);
+      if (r && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(r);
+      }
+    }
+    for (const r of rooms) {
+      if (!seen.has(r.id)) ordered.push(r);
+    }
+    return ordered;
+  }, [rooms, roomOrder]);
+  orderedRoomsRef.current = orderedRooms;
+
   const floors = useMemo(() => {
-    const set = new Set(rooms.map((r) => r.floor));
+    const set = new Set(orderedRooms.map((r) => r.floor));
     return ['ALL', ...Array.from(set)];
-  }, [rooms]);
+  }, [orderedRooms]);
 
   const filteredRooms = useMemo(() => {
-    return rooms.filter((r) => {
+    return orderedRooms.filter((r) => {
       const matchFloor = floorFilter === 'ALL' || r.floor === floorFilter;
       const q = searchQuery.trim().toLowerCase();
       const matchSearch =
         !q || r.name.toLowerCase().includes(q) || r.floor.toLowerCase().includes(q);
       return matchFloor && matchSearch;
     });
-  }, [rooms, floorFilter, searchQuery]);
+  }, [orderedRooms, floorFilter, searchQuery]);
 
   const handleIntrusionAlert = useCallback(
     (payload: {
@@ -825,7 +1117,7 @@ export default function App() {
     );
     // Jump automatically to the page that contains this camera when paginated
     if (windowCount > 0) {
-      const idx = roomsRef.current.findIndex((r) => r.id === roomId);
+      const idx = orderedRoomsRef.current.findIndex((r) => r.id === roomId);
       if (idx >= 0) {
         setCameraPage(Math.floor(idx / windowCount) + 1);
       }
@@ -857,15 +1149,15 @@ export default function App() {
     (targetRoomId: string) => {
       setDraggedRoomId((srcId) => {
         if (srcId && srcId !== targetRoomId) {
-          setRooms((prev) => {
-            const fromIdx = prev.findIndex((r) => r.id === srcId);
-            const toIdx = prev.findIndex((r) => r.id === targetRoomId);
-            if (fromIdx === -1 || toIdx === -1) return prev;
-            const next = [...prev];
+          const currentIds = orderedRoomsRef.current.map((r) => r.id);
+          const fromIdx = currentIds.indexOf(srcId);
+          const toIdx = currentIds.indexOf(targetRoomId);
+          if (fromIdx !== -1 && toIdx !== -1) {
+            const next = [...currentIds];
             const [moved] = next.splice(fromIdx, 1);
             next.splice(toIdx, 0, moved);
-            return next;
-          });
+            setRoomOrder(next);
+          }
         }
         return null;
       });
@@ -880,15 +1172,13 @@ export default function App() {
   }, []);
 
   const handleReorderRooms = useCallback((orderedVisibleIds: string[]) => {
-    setRooms((prev) => {
-      const visibleSet = new Set(orderedVisibleIds);
-      const byId = new Map(prev.map((r) => [r.id, r]));
-      const reorderedVisible = orderedVisibleIds
-        .map((id) => byId.get(id))
-        .filter((r): r is RoomConfig => Boolean(r));
-      let visCursor = 0;
-      return prev.map((r) => (visibleSet.has(r.id) ? reorderedVisible[visCursor++] : r));
-    });
+    const currentIds = orderedRoomsRef.current.map((r) => r.id);
+    const visibleSet = new Set(orderedVisibleIds);
+    let visCursor = 0;
+    const nextOrder = currentIds.map((id) =>
+      visibleSet.has(id) ? orderedVisibleIds[visCursor++] : id
+    );
+    setRoomOrder(nextOrder);
   }, []);
 
   const handleSelectWindowPreset = (count: number) => {
@@ -1045,6 +1335,10 @@ export default function App() {
       grid: {
         windowCount,
         gridCols,
+        roomOrder,
+        summaryViewMode,
+        summarySortBy,
+        summarySortDir,
       },
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -1069,6 +1363,10 @@ export default function App() {
     detectionIntervalMs,
     windowCount,
     gridCols,
+    roomOrder,
+    summaryViewMode,
+    summarySortBy,
+    summarySortDir,
   ]);
 
   const handleImportFullBackup = useCallback((jsonText: string) => {
@@ -1117,6 +1415,14 @@ export default function App() {
       if (data.grid && typeof data.grid === 'object') {
         if (typeof data.grid.windowCount === 'number') setWindowCount(data.grid.windowCount);
         if ([1, 2, 3, 4].includes(data.grid.gridCols)) setGridCols(data.grid.gridCols);
+        if (Array.isArray(data.grid.roomOrder)) setRoomOrder(data.grid.roomOrder);
+        if (data.grid.summaryViewMode === 'cards' || data.grid.summaryViewMode === 'table') {
+          setSummaryViewMode(data.grid.summaryViewMode);
+        }
+        if (data.grid.summarySortBy) setSummarySortBy(data.grid.summarySortBy);
+        if (data.grid.summarySortDir === 'asc' || data.grid.summarySortDir === 'desc') {
+          setSummarySortDir(data.grid.summarySortDir);
+        }
       }
       return {
         ok: true,
@@ -1675,6 +1981,14 @@ export default function App() {
           history={history}
           selectedRoomId={selectedChartRoomId}
           generalSettings={generalSettings}
+          viewMode={summaryViewMode}
+          sortBy={summarySortBy}
+          sortDir={summarySortDir}
+          onChangeSummaryPrefs={(next) => {
+            setSummaryViewMode(next.viewMode);
+            setSummarySortBy(next.sortBy);
+            setSummarySortDir(next.sortDir);
+          }}
           onSelectRoom={setSelectedChartRoomId}
           onInspectRoom={(r) => setInspectedRoomId(r.id)}
           onEditRoom={(r) => {
@@ -2051,8 +2365,8 @@ export default function App() {
             </div>
           ) : (
             <div className={`grid ${gridColsClass} gap-4`}>
-              {/* Render ALL rooms so background AI detection & Restricted Area alerts keep running across pages/filters, while hiding off-page/filtered tiles cleanly via CSS */}
-              {rooms.map((room) => {
+              {/* Render ALL rooms in the current user's personal order so background AI detection & Restricted Area alerts keep running across pages/filters, while hiding off-page/filtered tiles cleanly via CSS */}
+              {orderedRooms.map((room) => {
                 const isVisible = visibleRoomIdSet.has(room.id);
                 return (
                   <div

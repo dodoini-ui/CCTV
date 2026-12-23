@@ -18,6 +18,9 @@ import {
   Scan,
   Check,
   Activity,
+  Ban,
+  ChevronDown,
+  Pencil,
 } from 'lucide-react';
 import type {
   CameraSourceType,
@@ -490,6 +493,8 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   const [uploadName, setUploadName] = useState<string>('');
   const [rtspNonce, setRtspNonce] = useState(0);
   const [editingZone, setEditingZone] = useState(false);
+  const [zoneMenuOpen, setZoneMenuOpen] = useState(false);
+  const zoneMenuRef = useRef<HTMLDivElement | null>(null);
 
   const count = telemetry?.personCount ?? 0;
   const ignoredCount = telemetry?.ignoredNonPersonCount ?? 0;
@@ -526,6 +531,25 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
       setEditingZone(false);
     }
   }, [liveViewOpen, editingZone]);
+
+  // Close Zone dropdown menu on outside click or Escape
+  useEffect(() => {
+    if (!zoneMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (zoneMenuRef.current && !zoneMenuRef.current.contains(e.target as Node)) {
+        setZoneMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setZoneMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [zoneMenuOpen]);
 
   // Clean up object URLs on unmount or change
   useEffect(() => {
@@ -1402,21 +1426,43 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     demo: 'DEMO',
   }[room.sourceType];
 
-  const handleToggleZoneEditor = () => {
-    if (!editingZone) {
-      if (!liveViewOpen) {
-        onToggleLiveView(room.id);
-      }
-      if (!zoneEnabled) {
-        onUpdateZone(room.id, {
-          enabled: true,
-          points: activeZone.points.length >= 3 ? activeZone.points : DEFAULT_ZONE_POINTS,
-        });
-      }
-      setEditingZone(true);
-    } else {
-      setEditingZone(false);
+  const handleOpenZoneEditor = () => {
+    setZoneMenuOpen(false);
+    if (!liveViewOpen) {
+      onToggleLiveView(room.id);
     }
+    if (!zoneEnabled) {
+      onUpdateZone(room.id, {
+        enabled: true,
+        points: activeZone.points.length >= 3 ? activeZone.points : DEFAULT_ZONE_POINTS,
+      });
+    }
+    setEditingZone(true);
+  };
+
+  const handleDisableZone = () => {
+    setZoneMenuOpen(false);
+    setEditingZone(false);
+    onUpdateZone(room.id, {
+      ...activeZone,
+      enabled: false,
+    });
+  };
+
+  const handleEnableZone = () => {
+    setZoneMenuOpen(false);
+    onUpdateZone(room.id, {
+      enabled: true,
+      points: activeZone.points.length >= 3 ? activeZone.points : DEFAULT_ZONE_POINTS,
+    });
+  };
+
+  const handleZoneButtonClick = () => {
+    if (editingZone) {
+      setEditingZone(false);
+      return;
+    }
+    setZoneMenuOpen((prev) => !prev);
   };
 
   const handleApplyZonePreset = (presetId: ZonePresetId) => {
@@ -1525,24 +1571,109 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
             </CompactTip>
           )}
 
-          <CompactTip label={editingZone ? 'Selesai Edit Zona ROI' : 'Atur Pembatasan Zona (ROI)'}>
-            <button
-              type="button"
-              onClick={handleToggleZoneEditor}
-              className={`${
-                compactHeader ? 'p-1.5' : 'px-2 py-1'
-              } rounded-lg text-[11px] font-medium flex items-center gap-1 border transition ${
+          <div ref={zoneMenuRef} className="relative inline-flex">
+            <CompactTip
+              label={
                 editingZone
-                  ? 'bg-amber-500/25 text-amber-200 border-amber-500/50'
+                  ? 'Selesai Edit Zona ROI'
                   : zoneEnabled
-                  ? 'bg-cyan-500/15 text-cyan-200 border-cyan-500/35 hover:bg-cyan-500/25'
-                  : 'bg-slate-800/90 text-slate-300 border-slate-700 hover:text-white hover:bg-slate-700'
-              }`}
+                  ? 'Menu Pembatasan Zona (Aktif — klik untuk Edit / Disable)'
+                  : 'Menu Pembatasan Zona (Nonaktif — klik untuk Atur)'
+              }
             >
-              <Scan className="w-3.5 h-3.5" />
-              {!compactHeader && 'Zona'}
-            </button>
-          </CompactTip>
+              <button
+                type="button"
+                onClick={handleZoneButtonClick}
+                className={`${
+                  compactHeader ? 'p-1.5' : 'px-2 py-1'
+                } rounded-lg text-[11px] font-medium flex items-center gap-1 border transition ${
+                  editingZone
+                    ? 'bg-amber-500/25 text-amber-200 border-amber-500/50'
+                    : zoneEnabled
+                    ? 'bg-cyan-500/15 text-cyan-200 border-cyan-500/35 hover:bg-cyan-500/25'
+                    : 'bg-slate-800/90 text-slate-300 border-slate-700 hover:text-white hover:bg-slate-700'
+                }`}
+              >
+                <Scan className="w-3.5 h-3.5" />
+                {!compactHeader && (
+                  <>
+                    <span>Zona</span>
+                    {!editingZone && <ChevronDown className="w-3 h-3 opacity-75" />}
+                  </>
+                )}
+              </button>
+            </CompactTip>
+
+            {zoneMenuOpen && !editingZone && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute right-0 top-full mt-1.5 w-52 rounded-xl bg-surface-950 border border-slate-700 shadow-2xl z-40 overflow-hidden text-xs"
+              >
+                <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-300">Pembatasan Zona</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold border ${
+                      zoneEnabled
+                        ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    {zoneEnabled ? `Aktif · ${activeZone.points.length} titik` : 'Disable'}
+                  </span>
+                </div>
+
+                <div className="p-1.5 space-y-1">
+                  <button
+                    type="button"
+                    onClick={handleOpenZoneEditor}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11px] font-medium text-slate-200 hover:bg-slate-800 flex items-center gap-2 transition"
+                  >
+                    <Pencil className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                    <span>{zoneEnabled ? 'Edit Area Zona (ROI)' : 'Atur & Aktifkan Zona'}</span>
+                  </button>
+
+                  {zoneEnabled ? (
+                    <button
+                      type="button"
+                      onClick={handleDisableZone}
+                      className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11px] font-semibold text-rose-300 hover:bg-rose-500/15 flex items-center gap-2 transition"
+                    >
+                      <Ban className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                      <span>Disable Zona</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleEnableZone}
+                      className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/15 flex items-center gap-2 transition"
+                    >
+                      <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span>Aktifkan Zona Tersimpan</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="px-2.5 py-2 border-t border-slate-800 bg-surface-900/60">
+                  <p className="text-[10px] text-slate-400 mb-1.5">Preset Cepat:</p>
+                  <div className="flex flex-wrap gap-1">
+                    {(['center', 'left', 'right', 'bottom', 'full'] as ZonePresetId[]).map((pid) => (
+                      <button
+                        key={pid}
+                        type="button"
+                        onClick={() => {
+                          handleApplyZonePreset(pid);
+                          setZoneMenuOpen(false);
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-slate-200 transition"
+                      >
+                        {ZONE_PRESETS[pid].label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
 
           <CompactTip label={liveViewOpen ? 'Tutup Live View (deteksi tetap jalan)' : 'Buka Live View'}>
             <button
@@ -1939,13 +2070,11 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => {
-                onUpdateZone(room.id, { ...activeZone, enabled: false });
-                setEditingZone(false);
-              }}
-              className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200"
+              onClick={handleDisableZone}
+              className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 inline-flex items-center gap-1"
             >
-              Nonaktifkan Zona
+              <Ban className="w-3 h-3" />
+              Disable Zona
             </button>
             <button
               type="button"

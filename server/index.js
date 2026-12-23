@@ -62,6 +62,8 @@ const DATA_DIR = process.env.ROOMSIGHT_DATA_DIR
   : path.join(process.env.LOCALAPPDATA || homedir(), 'RoomSight-Occupancy');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
+const GLOBAL_CONFIG_FILE = path.join(DATA_DIR, 'global-config.json');
+const USER_PREFS_FILE = path.join(DATA_DIR, 'user-prefs.json');
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 mkdirSync(DATA_DIR, { recursive: true });
@@ -154,8 +156,44 @@ function saveSessions(sessions) {
   }
 }
 
+function loadGlobalConfig() {
+  try {
+    if (existsSync(GLOBAL_CONFIG_FILE)) {
+      const parsed = JSON.parse(readFileSync(GLOBAL_CONFIG_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function saveGlobalConfig(cfg) {
+  mkdirSync(DATA_DIR, { recursive: true });
+  writeFileSync(GLOBAL_CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8');
+}
+
+function loadUserPrefs() {
+  try {
+    if (existsSync(USER_PREFS_FILE)) {
+      const parsed = JSON.parse(readFileSync(USER_PREFS_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+function saveUserPrefs(prefsMap) {
+  mkdirSync(DATA_DIR, { recursive: true });
+  writeFileSync(USER_PREFS_FILE, JSON.stringify(prefsMap, null, 2), 'utf8');
+}
+
 let usersStore = loadUsers();
 let sessionsStore = loadSessions();
+let globalConfigStore = loadGlobalConfig();
+let userPrefsStore = loadUserPrefs();
 
 function extractToken(req) {
   const auth = req.headers.authorization;
@@ -201,7 +239,7 @@ function requireAdmin(req, res, next) {
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '20mb' }));
 
 const SOI = Buffer.from([0xff, 0xd8]);
 const EOI = Buffer.from([0xff, 0xd9]);
@@ -581,9 +619,135 @@ app.delete('/api/users/:id', requireAdmin, (req, res) => {
   for (const [tok, sess] of Object.entries(sessionsStore)) {
     if (sess.userId === target.id) delete sessionsStore[tok];
   }
+  if (userPrefsStore[target.id]) {
+    delete userPrefsStore[target.id];
+    saveUserPrefs(userPrefsStore);
+  }
   saveUsers(usersStore);
   saveSessions(sessionsStore);
   return res.json({ ok: true });
+});
+
+// ============================================================================
+// Global Server Config & Per-Profile Layout Preferences Endpoints
+// ============================================================================
+app.get('/api/config/branding', (_req, res) => {
+  const gs = globalConfigStore?.generalSettings;
+  if (!gs || typeof gs !== 'object') {
+    return res.json({ ok: true, branding: null });
+  }
+  return res.json({
+    ok: true,
+    branding: {
+      appTitle: gs.appTitle,
+      appSubtitle: gs.appSubtitle,
+      headerBadgeText: gs.headerBadgeText,
+      logoType: gs.logoType,
+      logoIcon: gs.logoIcon,
+      logoColor: gs.logoColor,
+      customLogoDataUrl: gs.customLogoDataUrl ?? null,
+    },
+  });
+});
+
+app.get('/api/config/global', requireAuth, (_req, res) => {
+  return res.json({
+    ok: true,
+    config: globalConfigStore,
+  });
+});
+
+app.put('/api/config/global', requireAuth, (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({
+      ok: false,
+      error: 'Role Viewer hanya dapat mengubah tata letak profil sendiri, bukan konfigurasi global server.',
+    });
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const prev = globalConfigStore && typeof globalConfigStore === 'object' ? globalConfigStore : {};
+
+  const next = {
+    rooms: Array.isArray(body.rooms) ? body.rooms : prev.rooms || [],
+    sensitivity:
+      body.sensitivity && typeof body.sensitivity === 'object'
+        ? body.sensitivity
+        : prev.sensitivity || null,
+    generalSettings:
+      req.authUser.role === 'admin' || !prev.generalSettings
+        ? body.generalSettings && typeof body.generalSettings === 'object'
+          ? body.generalSettings
+          : prev.generalSettings || null
+        : prev.generalSettings,
+    alertReportSettings:
+      body.alertReportSettings && typeof body.alertReportSettings === 'object'
+        ? body.alertReportSettings
+        : prev.alertReportSettings || null,
+    updatedAt: Date.now(),
+    updatedBy: req.authUser.username,
+  };
+
+  globalConfigStore = next;
+  saveGlobalConfig(globalConfigStore);
+  return res.json({ ok: true, config: globalConfigStore });
+});
+
+app.get('/api/preferences/me', requireAuth, (req, res) => {
+  const prefs = userPrefsStore[req.authUser.id] || null;
+  return res.json({ ok: true, prefs });
+});
+
+app.put('/api/preferences/me', requireAuth, (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const prev = userPrefsStore[req.authUser.id] || {};
+
+  const validThemes = ['dark', 'light', 'cyberpunk'];
+  const validWindows = [0, 1, 2, 4, 6, 9, 12];
+  const validCols = [1, 2, 3, 4];
+  const validSortKeys = [
+    'custom',
+    'name',
+    'floor',
+    'count',
+    'capacity',
+    'remaining',
+    'percent',
+    'peak',
+    'status',
+  ];
+
+  const next = {
+    theme: validThemes.includes(body.theme) ? body.theme : prev.theme || 'dark',
+    windowCount: validWindows.includes(Number(body.windowCount))
+      ? Number(body.windowCount)
+      : prev.windowCount ?? 4,
+    gridCols: validCols.includes(Number(body.gridCols))
+      ? Number(body.gridCols)
+      : prev.gridCols ?? 2,
+    roomOrder: Array.isArray(body.roomOrder)
+      ? body.roomOrder.filter((id) => typeof id === 'string')
+      : Array.isArray(prev.roomOrder)
+      ? prev.roomOrder
+      : [],
+    summaryViewMode:
+      body.summaryViewMode === 'table' || body.summaryViewMode === 'cards'
+        ? body.summaryViewMode
+        : prev.summaryViewMode || 'cards',
+    summarySortBy: validSortKeys.includes(body.summarySortBy)
+      ? body.summarySortBy
+      : prev.summarySortBy || 'custom',
+    summarySortDir:
+      body.summarySortDir === 'asc' || body.summarySortDir === 'desc'
+        ? body.summarySortDir
+        : prev.summarySortDir || 'desc',
+    showBoxes: typeof body.showBoxes === 'boolean' ? body.showBoxes : prev.showBoxes ?? true,
+    updatedAt: Date.now(),
+  };
+
+  userPrefsStore[req.authUser.id] = next;
+  saveUserPrefs(userPrefsStore);
+  return res.json({ ok: true, prefs: next });
 });
 
 /**
