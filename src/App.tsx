@@ -30,6 +30,7 @@ import {
   MonitorDown,
   Maximize,
   Minimize2,
+  HardHat,
   LogOut,
   Loader2,
 } from 'lucide-react';
@@ -44,6 +45,7 @@ import type {
   GeneralSettings,
   IntrusionAlertRecord,
   OccupancyHistoryPoint,
+  PpeItemId,
   RoomConfig,
   RoomTelemetry,
   RtspHealth,
@@ -63,7 +65,11 @@ import {
 } from './data/defaultSettings';
 import { getSensitivityMeta, loadPersonDetector, type DetectorStatus } from './services/personDetector';
 import { STABILIZATION_PROFILES } from './services/occupancyStabilizer';
-import { playRestrictedAreaAlarm, sendBrowserIntrusionNotification } from './services/alertAudio';
+import {
+  playRestrictedAreaAlarm,
+  sendBrowserIntrusionNotification,
+  stopRestrictedAreaAlarm,
+} from './services/alertAudio';
 import {
   resolveReportChannels,
   sendAlertScreenshotReport,
@@ -77,6 +83,12 @@ import {
   saveGlobalConfigApi,
   saveUserPreferencesApi,
 } from './services/configApi';
+import {
+  fetchPpeStatusApi,
+  INITIAL_PPE_STATUS,
+  PPE_ITEM_META,
+  type PpeEngineStatus,
+} from './services/ppeApi';
 import { CameraFeedCard } from './components/CameraFeedCard';
 import { OccupancyChart } from './components/OccupancyChart';
 import { RoomOccupancySummary } from './components/RoomOccupancySummary';
@@ -276,6 +288,24 @@ export default function App() {
     ffmpegSource: null,
     activeStreams: 0,
   });
+  const [ppeStatus, setPpeStatus] = useState<PpeEngineStatus>(INITIAL_PPE_STATUS);
+
+  const refreshPpeStatus = useCallback(() => {
+    fetchPpeStatusApi().then((st) => {
+      if (st) setPpeStatus(st);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    refreshPpeStatus();
+  }, [currentUser?.id, refreshPpeStatus]);
+
+  useEffect(() => {
+    if (!currentUser || ppeStatus.downloadState.status !== 'downloading') return;
+    const timer = setInterval(refreshPpeStatus, 1500);
+    return () => clearInterval(timer);
+  }, [currentUser, ppeStatus.downloadState.status, refreshPpeStatus]);
 
   const prevOverCapRef = useRef<Record<string, boolean>>({});
   const roomsRef = useRef(rooms);
@@ -1075,7 +1105,7 @@ export default function App() {
       ]);
 
       if (!globalAlarmMutedRef.current && (room.alertSoundEnabled ?? true)) {
-        playRestrictedAreaAlarm();
+        playRestrictedAreaAlarm(alertReportSettingsRef.current);
       }
       sendBrowserIntrusionNotification(room.name, personCount);
 
@@ -1104,6 +1134,87 @@ export default function App() {
     []
   );
 
+  const handlePpeViolationAlert = useCallback(
+    (payload: {
+      room: RoomConfig;
+      missingCount: number;
+      missingItems: PpeItemId[];
+      maxConfidence: number;
+      snapshotDataUrl?: string;
+    }) => {
+      const { room, missingCount, missingItems, maxConfidence, snapshotDataUrl } = payload;
+      const now = Date.now();
+      const missingText =
+        missingItems.length > 0
+          ? missingItems.map((i) => PPE_ITEM_META[i].label.toUpperCase()).join(', ')
+          : 'APD WAJIB';
+      const msg = `PELANGGARAN WAJIB APD (K3)! Terdeteksi ${missingCount} orang TANPA ${missingText} di ${room.name}.`;
+      const record: IntrusionAlertRecord = {
+        id: `ppe-${room.id}-${now}`,
+        timestamp: now,
+        roomId: room.id,
+        roomName: room.name,
+        floor: room.floor,
+        personCount: missingCount,
+        maxConfidence,
+        snapshotDataUrl,
+        acknowledged: false,
+        kind: 'ppe',
+        missingPpeItems: missingItems,
+        message: msg,
+      };
+
+      setAlerts((prev) => [record, ...prev.slice(0, 99)]);
+
+      setPendingPopups((prev) => ({
+        ...prev,
+        [room.id]: record,
+      }));
+
+      setEvents((ev) => [
+        {
+          id: `ev-ppe-${room.id}-${now}`,
+          timestamp: now,
+          roomId: room.id,
+          roomName: room.name,
+          type: 'alert',
+          message: msg,
+          personCount: missingCount,
+          capacity: room.capacity,
+        },
+        ...ev.slice(0, 49),
+      ]);
+
+      if (!globalAlarmMutedRef.current && (room.ppeAlertEnabled ?? room.helmetAlertEnabled ?? true)) {
+        playRestrictedAreaAlarm(alertReportSettingsRef.current);
+      }
+
+      const reportCfg = alertReportSettingsRef.current;
+      const targetChannels = resolveReportChannels(room, reportCfg);
+      if (targetChannels.length > 0) {
+        sendAlertScreenshotReport(targetChannels, reportCfg, {
+          roomName: room.name,
+          floor: room.floor,
+          personCount: missingCount,
+          maxConfidence,
+          timestamp: now,
+          snapshotDataUrl,
+          kind: 'ppe',
+          missingPpeItems: missingItems.map((i) => PPE_ITEM_META[i].label),
+        }).then((res) => {
+          setAlerts((prev) =>
+            prev.map((a) =>
+              a.id === record.id
+                ? { ...a, deliveryStatus: { ...a.deliveryStatus, ...res.results } }
+                : a
+            )
+          );
+        });
+      }
+    },
+    []
+  );
+
   const handleManualSendReport = useCallback(
     async (alert: IntrusionAlertRecord, channel: DispatchChannel) => {
       const cfg = alertReportSettingsRef.current;
@@ -1114,6 +1225,7 @@ export default function App() {
         maxConfidence: alert.maxConfidence,
         timestamp: alert.timestamp,
         snapshotDataUrl: alert.snapshotDataUrl,
+        kind: alert.kind,
       });
       const fallbackStatus =
         res.results[channel] ?? {
@@ -1151,6 +1263,23 @@ export default function App() {
     );
   }, []);
 
+  const handleUpdateRoomPpe = useCallback((roomId: string, items: PpeItemId[]) => {
+    setRooms((prev) =>
+      prev.map((r) =>
+        r.id === roomId
+          ? {
+              ...r,
+              ppeRequiredItems: items,
+              helmetRequired: items.includes('helmet'),
+              ppeAlertEnabled: r.ppeAlertEnabled ?? r.helmetAlertEnabled ?? true,
+              helmetAlertEnabled: r.ppeAlertEnabled ?? r.helmetAlertEnabled ?? true,
+              ppeConfidence: r.ppeConfidence ?? 0.4,
+            }
+          : r
+      )
+    );
+  }, []);
+
   const handleToggleLiveView = useCallback((roomId: string) => {
     setOpenLiveViewIds((prev) => {
       const willOpen = !prev[roomId];
@@ -1167,6 +1296,7 @@ export default function App() {
   }, []);
 
   const handleOpenRoomLiveView = useCallback((roomId: string) => {
+    stopRestrictedAreaAlarm();
     setActiveTab('liveview');
     setOpenLiveViewIds((prev) => ({ ...prev, [roomId]: true }));
     if (videoWallActive) {
@@ -1181,7 +1311,8 @@ export default function App() {
     });
     setAlerts((prev) =>
       prev.map((a) =>
-        a.roomId === roomId && (a.kind === 'restricted' || a.kind === 'motion')
+        a.roomId === roomId &&
+        (a.kind === 'restricted' || a.kind === 'motion' || a.kind === 'helmet' || a.kind === 'ppe')
           ? { ...a, acknowledged: true }
           : a
       )
@@ -1937,11 +2068,18 @@ export default function App() {
             alerts={alerts}
             globalAlarmMuted={globalAlarmMuted}
             restrictedModelBase={restrictedModelBase}
+            ppeStatus={ppeStatus}
+            onRefreshPpeStatus={refreshPpeStatus}
             reportSettings={alertReportSettings}
             onChangeReportSettings={setAlertReportSettings}
             onManualSendReport={handleManualSendReport}
             onChangeRestrictedModelBase={setRestrictedModelBase}
-            onToggleGlobalMute={() => setGlobalAlarmMuted((m) => !m)}
+            onToggleGlobalMute={() =>
+              setGlobalAlarmMuted((m) => {
+                if (!m) stopRestrictedAreaAlarm();
+                return !m;
+              })
+            }
             onUpdateRoom={handleSaveRoom}
             onEditRoom={handleEditRoomClick}
             onOpenRoomLiveView={handleOpenRoomLiveView}
@@ -2673,6 +2811,7 @@ export default function App() {
                           onToggleVideoWallFocus={handleToggleVideoWallFocus}
                           generalSettings={generalSettings}
                           modelReady={detectorStatus.state === 'ready'}
+                          ppeModelLoaded={ppeStatus.modelLoaded}
                           isDragging={draggedRoomId === room.id}
                           isDropTarget={dropTargetRoomId === room.id && draggedRoomId !== room.id}
                           onDragStartCard={handleDragStartCard}
@@ -2681,8 +2820,11 @@ export default function App() {
                           onDragEndCard={handleDragEndCard}
                           onUpdateZone={handleUpdateZone}
                           onToggleMotion={handleToggleMotion}
+                          onUpdateRoomPpe={handleUpdateRoomPpe}
+                          onOpenPpeModelManager={() => setActiveTab('alerts')}
                           onTelemetry={handleTelemetry}
                           onIntrusionAlert={handleIntrusionAlert}
+                          onPpeViolationAlert={handlePpeViolationAlert}
                           onToggleLiveView={handleToggleLiveView}
                           onQuickSourceChange={handleQuickSourceChange}
                           onToggleEnabled={handleToggleEnabled}
@@ -2706,37 +2848,54 @@ export default function App() {
         <div className="fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm space-y-2.5 max-h-[75vh] overflow-y-auto pr-0.5">
           {pendingPopupList.map((popup) => {
             const isMotionPopup = popup.kind === 'motion';
+            const isHelmetPopup = popup.kind === 'helmet' || popup.kind === 'ppe';
             const liveCountNow = telemetryMap[popup.roomId]?.personCount ?? 0;
+            const liveMissingHelmetNow =
+              telemetryMap[popup.roomId]?.ppeViolationCount ??
+              telemetryMap[popup.roomId]?.helmetMissingCount ??
+              0;
             const liveMotionNow = Boolean(telemetryMap[popup.roomId]?.motionDetected);
             return (
               <div
                 key={popup.roomId}
                 className={`bg-surface-900/95 backdrop-blur-md border-2 rounded-2xl shadow-2xl overflow-hidden ${
-                  isMotionPopup
+                  isHelmetPopup
+                    ? 'border-amber-500 shadow-amber-950/70'
+                    : isMotionPopup
                     ? 'border-orange-500 shadow-orange-950/70'
                     : 'border-rose-500 shadow-rose-950/70'
                 }`}
               >
                 <div
                   className={`px-3.5 py-2.5 flex items-center justify-between gap-2 ${
-                    isMotionPopup ? 'bg-orange-600/95' : 'bg-rose-600/95'
+                    isHelmetPopup
+                      ? 'bg-amber-600/95'
+                      : isMotionPopup
+                      ? 'bg-orange-600/95'
+                      : 'bg-rose-600/95'
                   }`}
                 >
                   <div className="flex items-center gap-2 text-white">
-                    {isMotionPopup ? (
+                    {isHelmetPopup ? (
+                      <HardHat className="w-4 h-4 animate-pulse shrink-0" />
+                    ) : isMotionPopup ? (
                       <Activity className="w-4 h-4 animate-pulse shrink-0" />
                     ) : (
                       <ShieldAlert className="w-4 h-4 animate-pulse shrink-0" />
                     )}
                     <span className="text-xs font-bold tracking-wide uppercase">
-                      {isMotionPopup
+                      {isHelmetPopup
+                        ? 'Peringatan Wajib APD / K3'
+                        : isMotionPopup
                         ? 'Peringatan Deteksi Gerakan'
                         : generalSettings.restrictedAlertTitle || 'Peringatan Restricted Area'}
                     </span>
                   </div>
                   <span
                     className={`text-[10px] font-mono px-2 py-0.5 rounded-full ${
-                      isMotionPopup
+                      isHelmetPopup
+                        ? 'bg-amber-950/60 text-amber-100'
+                        : isMotionPopup
                         ? 'bg-orange-950/60 text-orange-100'
                         : 'bg-rose-950/60 text-rose-100'
                     }`}
@@ -2752,14 +2911,34 @@ export default function App() {
                         src={popup.snapshotDataUrl}
                         alt={`Peringatan ${popup.roomName}`}
                         className={`w-24 aspect-video rounded-lg object-cover border bg-black shrink-0 ${
-                          isMotionPopup ? 'border-orange-500/40' : 'border-rose-500/40'
+                          isHelmetPopup
+                            ? 'border-amber-500/40'
+                            : isMotionPopup
+                            ? 'border-orange-500/40'
+                            : 'border-rose-500/40'
                         }`}
                       />
                     )}
                     <div className="min-w-0 flex-1">
                       <p className="text-sm font-bold text-white truncate">{popup.roomName}</p>
                       <p className="text-[11px] text-slate-400">{popup.floor}</p>
-                      {isMotionPopup ? (
+                      {isHelmetPopup ? (
+                        <>
+                          <p className="text-xs text-amber-200 mt-1 font-medium">
+                            Terdeteksi {popup.personCount} orang TANPA{' '}
+                            {popup.missingPpeItems && popup.missingPpeItems.length > 0
+                              ? popup.missingPpeItems
+                                  .map((i) => PPE_ITEM_META[i].shortLabel.toUpperCase())
+                                  .join(', ')
+                              : 'APD WAJIB'}
+                          </p>
+                          <p className="text-[10px] mt-0.5 text-slate-400">
+                            {liveMissingHelmetNow > 0
+                              ? `● Masih ada ${liveMissingHelmetNow} pelanggaran APD di kamera`
+                              : '○ Pelanggaran sempat terdeteksi — belum ditinjau'}
+                          </p>
+                        </>
+                      ) : isMotionPopup ? (
                         <>
                           <p className="text-xs text-orange-200 mt-1 font-medium">
                             Pergerakan objek terdeteksi ({popup.motionPercent ?? 0}% area)
@@ -2792,7 +2971,9 @@ export default function App() {
                     type="button"
                     onClick={() => handleOpenRoomLiveView(popup.roomId)}
                     className={`w-full py-2 px-3 rounded-xl text-white text-xs font-bold flex items-center justify-center gap-1.5 transition shadow-md ${
-                      isMotionPopup
+                      isHelmetPopup
+                        ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-amber-950/50'
+                        : isMotionPopup
                         ? 'bg-orange-500 hover:bg-orange-400 shadow-orange-950/50'
                         : 'bg-rose-500 hover:bg-rose-400 shadow-rose-950/50'
                     }`}

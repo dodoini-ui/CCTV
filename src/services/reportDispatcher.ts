@@ -35,7 +35,7 @@ export async function sendAlertScreenshotReport(
   alert: Pick<
     IntrusionAlertRecord,
     'roomName' | 'floor' | 'personCount' | 'maxConfidence' | 'timestamp' | 'snapshotDataUrl'
-  > & { caption?: string }
+  > & { caption?: string; kind?: IntrusionAlertRecord['kind']; missingPpeItems?: string[] }
 ): Promise<{ ok: boolean; results: AlertDeliveryStatus; error?: string }> {
   try {
     const resp = await fetch('/api/alerts/send-report', {

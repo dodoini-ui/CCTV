@@ -1,6 +1,16 @@
 export type CameraSourceType = 'demo' | 'webcam' | 'rtsp' | 'upload';
 export type StabilizationLevel = 'off' | 'light' | 'balanced' | 'strong';
 export type DetectorModelBase = 'mobilenet_v2' | 'lite_mobilenet_v2';
+export type PpeItemId = 'helmet' | 'glasses' | 'vest' | 'mask' | 'gloves';
+
+export interface PpeDetectionBox {
+  id: number;
+  bbox: [number, number, number, number]; // [x, y, width, height] in source pixel coordinates
+  score: number;
+  item: PpeItemId;
+  isViolation: boolean;
+  rawLabel: string;
+}
 
 export interface PersonBox {
   id: number;
@@ -8,11 +18,19 @@ export interface PersonBox {
   score: number;
   /** True when the person track is temporarily held during brief occlusion/drop */
   held?: boolean;
+  /** Hard-hat / safety helmet check when room.helmetRequired is enabled */
+  helmetStatus?: 'wearing' | 'missing' | 'unknown';
+  helmetColor?: string;
+  helmetScore?: number;
+  /** Modular PPE / APD compliance results for all selected required items */
+  ppeWearing?: PpeItemId[];
+  ppeMissing?: PpeItemId[];
 }
 
 export type RestrictedScheduleMode = 'always' | 'scheduled';
 export type ReportChannelMode = 'inherit' | 'none' | 'telegram' | 'whatsapp' | 'both';
 export type WhatsAppProvider = 'fonnte' | 'cloud_api' | 'webhook';
+export type AlarmSoundMode = 'default' | 'siren' | 'bell' | 'custom';
 
 export interface AlertReportSettings {
   autoSendEnabled: boolean;
@@ -27,6 +45,11 @@ export interface AlertReportSettings {
   waTarget: string;
   waPhoneNumberId: string;
   waWebhookUrl: string;
+  // Custom Alarm Sound (synced globally on server)
+  alarmSoundMode?: AlarmSoundMode;
+  customAlarmDataUrl?: string | null;
+  customAlarmFileName?: string | null;
+  alarmVolume?: number; // 0.1 to 1.0
 }
 
 export interface MotionBox {
@@ -75,6 +98,14 @@ export interface RoomConfig {
   motionAlertEnabled?: boolean; // Trigger persistent alert popup & snapshot on motion
   /** Screenshot report channel override for this Restricted Area camera */
   reportChannelMode?: ReportChannelMode;
+  /** Mandatory Safety Helmet (K3 / Hard-Hat) zone settings (legacy shorthand, synced with ppeRequiredItems) */
+  helmetRequired?: boolean;
+  helmetAlertEnabled?: boolean;
+  helmetSensitivity?: number; // 0.2 (Ketat) - 0.8 (Sensitif), default 0.5
+  /** Modular selectable Mandatory PPE / APD items per area (Helm, Kacamata, Rompi, Masker, Sarung Tangan) */
+  ppeRequiredItems?: PpeItemId[];
+  ppeAlertEnabled?: boolean;
+  ppeConfidence?: number; // 0.25 - 0.80, default 0.40
 }
 
 export interface AlertDeliveryStatus {
@@ -93,8 +124,9 @@ export interface IntrusionAlertRecord {
   motionPercent?: number;
   snapshotDataUrl?: string;
   acknowledged: boolean;
-  kind: 'restricted' | 'motion' | 'capacity';
+  kind: 'restricted' | 'motion' | 'helmet' | 'ppe' | 'capacity';
   message: string;
+  missingPpeItems?: PpeItemId[];
   deliveryStatus?: AlertDeliveryStatus;
 }
 
@@ -112,6 +144,14 @@ export interface RoomTelemetry {
   motionBoxes?: MotionBox[];
   /** Number of humans in a Restricted Area that satisfied BOTH similarity AND motion */
   restrictedMovingCount?: number;
+  /** Safety helmet counts when room.helmetRequired is enabled */
+  helmetWearingCount?: number;
+  helmetMissingCount?: number;
+  /** Modular PPE / APD detection results (ONNX YOLO server engine + fallback) */
+  ppeBoxes?: PpeDetectionBox[];
+  ppeViolationCount?: number;
+  ppeMissingSummary?: Partial<Record<PpeItemId, number>>;
+  ppeEngineMode?: 'onnx-yolo' | 'fallback-color' | 'demo' | 'none';
   effectiveThreshold: number;
   sourceWidth: number;
   sourceHeight: number;

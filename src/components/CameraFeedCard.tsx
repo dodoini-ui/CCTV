@@ -23,6 +23,7 @@ import {
   Ban,
   ChevronDown,
   Pencil,
+  HardHat,
 } from 'lucide-react';
 import type {
   CameraSourceType,
@@ -31,6 +32,8 @@ import type {
   GeneralSettings,
   MotionBox,
   PersonBox,
+  PpeDetectionBox,
+  PpeItemId,
   RoomConfig,
   RoomTelemetry,
   StabilizationLevel,
@@ -38,6 +41,14 @@ import type {
 import { detectPersonsOnly } from '../services/personDetector';
 import { RoomOccupancyStabilizer } from '../services/occupancyStabilizer';
 import { RoomMotionDetector } from '../services/motionDetector';
+import { evaluateHelmetsForPersons } from '../services/helmetDetector';
+import {
+  ALL_PPE_ITEMS,
+  detectPpeOnServerApi,
+  encodeFrameToJpegBase64,
+  getRoomRequiredPpe,
+  PPE_ITEM_META,
+} from '../services/ppeApi';
 import { getOccupancyLevel, isRestrictedScheduleActive } from '../data/defaultRooms';
 import {
   DEFAULT_ZONE_POINTS,
@@ -64,6 +75,7 @@ interface CameraFeedCardProps {
   onToggleVideoWallFocus?: (roomId: string) => void;
   generalSettings?: GeneralSettings;
   modelReady: boolean;
+  ppeModelLoaded?: boolean;
   isDragging?: boolean;
   isDropTarget?: boolean;
   onDragStartCard?: (roomId: string) => void;
@@ -72,10 +84,19 @@ interface CameraFeedCardProps {
   onDragEndCard?: () => void;
   onUpdateZone: (roomId: string, zone: DetectionZone) => void;
   onToggleMotion: (roomId: string) => void;
+  onUpdateRoomPpe: (roomId: string, items: PpeItemId[]) => void;
+  onOpenPpeModelManager?: () => void;
   onTelemetry: (roomId: string, update: Partial<RoomTelemetry>) => void;
   onIntrusionAlert: (payload: {
     room: RoomConfig;
     personCount: number;
+    maxConfidence: number;
+    snapshotDataUrl?: string;
+  }) => void;
+  onPpeViolationAlert: (payload: {
+    room: RoomConfig;
+    missingCount: number;
+    missingItems: PpeItemId[];
     maxConfidence: number;
     snapshotDataUrl?: string;
   }) => void;
@@ -99,6 +120,9 @@ interface DemoPerson {
   present: boolean;
   toggleAt: number;
   shirtColor: string;
+  hasHelmet?: boolean;
+  helmetColorHex?: string;
+  helmetColorName?: string;
 }
 
 interface DemoStaticObj {
@@ -115,6 +139,7 @@ function drawPersonOverlay(
   outsideZoneDetections: PersonBox[],
   belowThresholdDetections: PersonBox[],
   motionBoxes: MotionBox[],
+  ppeBoxes: PpeDetectionBox[],
   srcW: number,
   srcH: number,
   strokeColor: string,
@@ -249,6 +274,41 @@ function drawPersonOverlay(
     });
   }
 
+  // Draw server-side ONNX YOLO PPE item boxes (glasses, helmet, vest, mask, gloves, or NO-* violations)
+  if (ppeBoxes.length > 0) {
+    ppeBoxes.forEach((pb) => {
+      const [bx, by, bw, bh] = pb.bbox;
+      const x = offsetX + bx * scale;
+      const y = offsetY + by * scale;
+      const w = bw * scale;
+      const h = bh * scale;
+      const meta = PPE_ITEM_META[pb.item];
+      const color = pb.isViolation ? '#f59e0b' : meta?.color || '#10b981';
+
+      ctx.save();
+      ctx.setLineDash(pb.isViolation ? [5, 3] : [3, 2]);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, w, h);
+
+      const lbl = pb.isViolation
+        ? `TANPA ${(meta?.shortLabel || pb.item).toUpperCase()} ${Math.round(pb.score * 100)}%`
+        : `${meta?.shortLabel || pb.item} ${Math.round(pb.score * 100)}%`;
+      ctx.setLineDash([]);
+      ctx.font = '600 10px Inter, system-ui, sans-serif';
+      const tw = ctx.measureText(lbl).width + 8;
+      const px = Math.max(2, Math.min(cw - tw - 2, x));
+      const py = y >= 18 ? y - 16 : y + h + 2;
+      ctx.fillStyle = pb.isViolation ? 'rgba(146, 64, 14, 0.92)' : 'rgba(6, 78, 59, 0.88)';
+      ctx.beginPath();
+      ctx.roundRect(px, py, tw, 15, 3);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(lbl, px + 4, py + 10.5);
+      ctx.restore();
+    });
+  }
+
   if (detections.length === 0 && (!showBelowThreshold || belowThresholdDetections.length === 0)) return;
 
   if (showBelowThreshold && belowThresholdDetections.length > 0) {
@@ -288,7 +348,7 @@ function drawPersonOverlay(
     });
   }
 
-  const boxColor = isIntrusion ? '#f43f5e' : strokeColor;
+  const defaultBoxColor = isIntrusion ? '#f43f5e' : strokeColor;
 
   detections.forEach((det, index) => {
     const [bx, by, bw, bh] = det.bbox;
@@ -297,12 +357,46 @@ function drawPersonOverlay(
     const w = bw * scale;
     const h = bh * scale;
 
+    const missingPpe = det.ppeMissing && det.ppeMissing.length > 0
+      ? det.ppeMissing
+      : det.helmetStatus === 'missing'
+      ? (['helmet'] as PpeItemId[])
+      : [];
+    const wearingPpe = det.ppeWearing && det.ppeWearing.length > 0
+      ? det.ppeWearing
+      : det.helmetStatus === 'wearing'
+      ? (['helmet'] as PpeItemId[])
+      : [];
+    const isPpeMissing = missingPpe.length > 0;
+    const isPpeWearing = !isPpeMissing && wearingPpe.length > 0;
+    const boxColor = isIntrusion
+      ? '#f43f5e'
+      : isPpeMissing
+      ? '#f59e0b'
+      : isPpeWearing
+      ? '#10b981'
+      : defaultBoxColor;
+
     ctx.fillStyle = `${boxColor}1f`;
     ctx.fillRect(x, y, w, h);
 
     ctx.strokeStyle = boxColor;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = isPpeMissing ? 2.5 : 2;
     ctx.strokeRect(x, y, w, h);
+
+    // Highlight head zone clearly when helmet/glasses/mask check is active
+    if ((isPpeMissing || isPpeWearing) && (missingPpe.includes('helmet') || missingPpe.includes('glasses') || wearingPpe.includes('helmet'))) {
+      const hx = x + w * 0.2;
+      const hy = y;
+      const hw = w * 0.6;
+      const hh = Math.max(10, h * 0.22);
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = isPpeMissing ? '#ef4444' : '#34d399';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(hx, hy, hw, hh);
+      ctx.restore();
+    }
 
     const corner = Math.min(14, w * 0.25, h * 0.25);
     ctx.lineWidth = 3;
@@ -321,10 +415,25 @@ function drawPersonOverlay(
     ctx.lineTo(x + w, y + h - corner);
     ctx.stroke();
 
-    const prefix = isIntrusion ? 'INTRUSI' : 'Orang';
-    const label = det.held
-      ? `${prefix} #${index + 1} · stabil`
-      : `${prefix} #${index + 1} · ${Math.round(det.score * 100)}%`;
+    let label: string;
+    if (isIntrusion) {
+      label = det.held
+        ? `INTRUSI #${index + 1} · stabil`
+        : `INTRUSI #${index + 1} · ${Math.round(det.score * 100)}%`;
+    } else if (isPpeMissing) {
+      const missingTxt = missingPpe.map((i) => PPE_ITEM_META[i].shortLabel.toUpperCase()).join(', ');
+      label = `TANPA ${missingTxt} #${index + 1}`;
+    } else if (isPpeWearing) {
+      const okTxt =
+        wearingPpe.length === 1 && wearingPpe[0] === 'helmet' && det.helmetColor
+          ? `HELM (${det.helmetColor})`
+          : wearingPpe.map((i) => PPE_ITEM_META[i].shortLabel).join('+');
+      label = `APD OK: ${okTxt} #${index + 1}`;
+    } else {
+      label = det.held
+        ? `Orang #${index + 1} · stabil`
+        : `Orang #${index + 1} · ${Math.round(det.score * 100)}%`;
+    }
     ctx.font = '600 11px Inter, system-ui, sans-serif';
     const textW = ctx.measureText(label).width;
     const pillW = textW + 12;
@@ -332,7 +441,13 @@ function drawPersonOverlay(
     const pillX = Math.max(2, Math.min(cw - pillW - 2, x));
     const pillY = y >= pillH + 4 ? y - pillH - 2 : y + 4;
 
-    ctx.fillStyle = isIntrusion ? 'rgba(136, 19, 55, 0.92)' : 'rgba(9, 13, 22, 0.88)';
+    ctx.fillStyle = isIntrusion
+      ? 'rgba(136, 19, 55, 0.92)'
+      : isPpeMissing
+      ? 'rgba(146, 64, 14, 0.94)'
+      : isPpeWearing
+      ? 'rgba(6, 78, 59, 0.9)'
+      : 'rgba(9, 13, 22, 0.88)';
     ctx.beginPath();
     ctx.roundRect(pillX, pillY, pillW, pillH, 5);
     ctx.fill();
@@ -351,7 +466,8 @@ function captureSnapshotWithBoxes(
   srcH: number,
   detections: PersonBox[],
   zone?: DetectionZone,
-  motionBoxes?: MotionBox[]
+  motionBoxes?: MotionBox[],
+  alertKind: 'restricted' | 'helmet' = 'restricted'
 ): string | undefined {
   if (srcW <= 0 || srcH <= 0) return undefined;
   try {
@@ -410,8 +526,9 @@ function captureSnapshotWithBoxes(
       ctx.restore();
     }
 
-    // Draw red alert boxes onto evidence thumbnail
-    ctx.strokeStyle = '#f43f5e';
+    // Draw alert boxes onto evidence thumbnail (red for Restricted Area, amber for No-Helmet K3)
+    const isHelmet = alertKind === 'helmet';
+    ctx.strokeStyle = isHelmet ? '#f59e0b' : '#f43f5e';
     ctx.lineWidth = 2;
     ctx.font = '600 10px Inter, sans-serif';
     detections.forEach((d, i) => {
@@ -420,8 +537,14 @@ function captureSnapshotWithBoxes(
       const w = d.bbox[2] * scale;
       const h = d.bbox[3] * scale;
       ctx.strokeRect(x, y, w, h);
-      ctx.fillStyle = 'rgba(159, 18, 57, 0.88)';
-      const lbl = `INTRUSI #${i + 1} ${Math.round(d.score * 100)}%`;
+      ctx.fillStyle = isHelmet ? 'rgba(146, 64, 14, 0.92)' : 'rgba(159, 18, 57, 0.88)';
+      const missingTxt =
+        d.ppeMissing && d.ppeMissing.length > 0
+          ? d.ppeMissing.map((it) => PPE_ITEM_META[it].shortLabel.toUpperCase()).join(', ')
+          : 'APD';
+      const lbl = isHelmet
+        ? `TANPA ${missingTxt} #${i + 1}`
+        : `INTRUSI #${i + 1} ${Math.round(d.score * 100)}%`;
       const tw = ctx.measureText(lbl).width + 8;
       ctx.fillRect(x, Math.max(0, y - 15), tw, 15);
       ctx.fillStyle = '#ffffff';
@@ -469,6 +592,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   onToggleVideoWallFocus,
   generalSettings,
   modelReady,
+  ppeModelLoaded = false,
   isDragging = false,
   isDropTarget = false,
   onDragStartCard,
@@ -477,8 +601,11 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   onDragEndCard,
   onUpdateZone,
   onToggleMotion,
+  onUpdateRoomPpe,
+  onOpenPpeModelManager,
   onTelemetry,
   onIntrusionAlert,
+  onPpeViolationAlert,
   onToggleLiveView,
   onQuickSourceChange,
   onToggleEnabled,
@@ -496,6 +623,8 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   const stabilizerRef = useRef<RoomOccupancyStabilizer>(new RoomOccupancyStabilizer());
   const motionDetectorRef = useRef<RoomMotionDetector>(new RoomMotionDetector());
   const lastAlertAtRef = useRef<number>(0);
+  const lastHelmetAlertAtRef = useRef<number>(0);
+  const helmetViolationStreakRef = useRef<number>(0);
 
   const [uploadUrl, setUploadUrl] = useState<string | null>(null);
   const [uploadKind, setUploadKind] = useState<'video' | 'image' | null>(null);
@@ -503,10 +632,12 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   const [rtspNonce, setRtspNonce] = useState(0);
   const [editingZone, setEditingZone] = useState(false);
   const [zoneMenuOpen, setZoneMenuOpen] = useState(false);
+  const [ppeMenuOpen, setPpeMenuOpen] = useState(false);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [isFallbackFullscreen, setIsFallbackFullscreen] = useState(false);
   const [viewportResizeTick, setViewportResizeTick] = useState(0);
   const zoneMenuRef = useRef<HTMLDivElement | null>(null);
+  const ppeMenuRef = useRef<HTMLDivElement | null>(null);
   const isSingleFullscreen = isNativeFullscreen || isFallbackFullscreen;
 
   const count = telemetry?.personCount ?? 0;
@@ -537,6 +668,13 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   const isIntrusionActive = room.enabled && restrictedArmed && restrictedMovingCount > 0;
   const isMotionActive = room.enabled && restrictedArmed && motionEnabled && Boolean(telemetry?.motionDetected);
   const motionPercent = telemetry?.motionPercent ?? 0;
+  const requiredPpe = getRoomRequiredPpe(room);
+  const ppeActive = requiredPpe.length > 0;
+  const helmetMissingCount = telemetry?.ppeViolationCount ?? telemetry?.helmetMissingCount ?? 0;
+  const isHelmetViolationActive = room.enabled && ppeActive && helmetMissingCount > 0;
+  const missingPpeSummaryEntries = Object.entries(telemetry?.ppeMissingSummary ?? {}).filter(
+    ([, v]) => typeof v === 'number' && v > 0
+  ) as [PpeItemId, number][];
 
   // Exit zone edit & single fullscreen automatically if Live View closes
   useEffect(() => {
@@ -625,16 +763,22 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     void handleToggleSingleFullscreen();
   };
 
-  // Close Zone dropdown menu on outside click or Escape
+  // Close Zone & PPE dropdown menus on outside click or Escape
   useEffect(() => {
-    if (!zoneMenuOpen) return;
+    if (!zoneMenuOpen && !ppeMenuOpen) return;
     const handleClickOutside = (e: MouseEvent) => {
       if (zoneMenuRef.current && !zoneMenuRef.current.contains(e.target as Node)) {
         setZoneMenuOpen(false);
       }
+      if (ppeMenuRef.current && !ppeMenuRef.current.contains(e.target as Node)) {
+        setPpeMenuOpen(false);
+      }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setZoneMenuOpen(false);
+      if (e.key === 'Escape') {
+        setZoneMenuOpen(false);
+        setPpeMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', handleClickOutside);
     document.addEventListener('keydown', handleKeyDown);
@@ -642,7 +786,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [zoneMenuOpen]);
+  }, [zoneMenuOpen, ppeMenuOpen]);
 
   // Clean up object URLs on unmount or change
   useEffect(() => {
@@ -651,10 +795,11 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     };
   }, [uploadUrl]);
 
-  // Reset temporal stabilizer & motion background when camera source/config changes
+  // Reset temporal stabilizer, motion background & helmet streak when camera source/config changes
   useEffect(() => {
     stabilizerRef.current.reset();
     motionDetectorRef.current.reset();
+    helmetViolationStreakRef.current = 0;
   }, [
     room.sourceType,
     room.rtspUrl,
@@ -662,6 +807,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     room.enabled,
     room.isRestrictedArea,
     room.motionDetectionEnabled,
+    room.helmetRequired,
     uploadUrl,
   ]);
 
@@ -685,6 +831,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
       telemetry?.outsideZoneDetections ?? [],
       telemetry?.belowThresholdDetections ?? [],
       motionEnabled ? telemetry?.motionBoxes ?? [] : [],
+      ppeActive ? telemetry?.ppeBoxes ?? [] : [],
       telemetry?.sourceWidth ?? 640,
       telemetry?.sourceHeight ?? 360,
       occ.strokeColor,
@@ -701,6 +848,8 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     telemetry?.outsideZoneDetections,
     telemetry?.belowThresholdDetections,
     telemetry?.motionBoxes,
+    telemetry?.ppeBoxes,
+    ppeActive,
     motionEnabled,
     telemetry?.sourceWidth,
     telemetry?.sourceHeight,
@@ -748,6 +897,60 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
       });
     },
     [room, onIntrusionAlert]
+  );
+
+  // Trigger Mandatory PPE / APD violation alert with 2-frame anti-flicker & cooldown
+  const maybeEmitHelmetViolationAlert = useCallback(
+    (
+      missingDetections: PersonBox[],
+      missingItems: PpeItemId[],
+      sourceForSnapshot?: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | ImageBitmap,
+      srcW = 0,
+      srcH = 0,
+      isStaticImage = false
+    ) => {
+      const reqPpe = getRoomRequiredPpe(room);
+      const alertAllowed = room.ppeAlertEnabled ?? room.helmetAlertEnabled ?? true;
+      if (!room.enabled || reqPpe.length === 0 || !alertAllowed) {
+        helmetViolationStreakRef.current = 0;
+        return;
+      }
+      if (missingDetections.length === 0 && missingItems.length === 0) {
+        helmetViolationStreakRef.current = 0;
+        return;
+      }
+
+      helmetViolationStreakRef.current += 1;
+      const requiredFrames = isStaticImage ? 1 : 2;
+      if (helmetViolationStreakRef.current < requiredFrames) return;
+
+      const cooldownMs = Math.max(5, Number(room.alertCooldownSec) || 15) * 1000;
+      const now = Date.now();
+      if (now - lastHelmetAlertAtRef.current < cooldownMs) return;
+      lastHelmetAlertAtRef.current = now;
+
+      const maxConfidence = Math.max(...missingDetections.map((d) => d.score), 0);
+      const snapshotDataUrl = sourceForSnapshot
+        ? captureSnapshotWithBoxes(
+            sourceForSnapshot,
+            srcW,
+            srcH,
+            missingDetections,
+            room.detectionZone,
+            undefined,
+            'helmet'
+          )
+        : undefined;
+
+      onPpeViolationAlert({
+        room,
+        missingCount: Math.max(1, missingDetections.length),
+        missingItems: missingItems.length > 0 ? missingItems : reqPpe,
+        maxConfidence,
+        snapshotDataUrl,
+      });
+    },
+    [room, onPpeViolationAlert]
   );
 
   // 1. WEBCAM SOURCE (stays active in background even when Live View is closed)
@@ -928,6 +1131,56 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
               stabilizationLevel
             );
 
+            // Modular PPE / APD evaluation: Server ONNX YOLO (if model installed) or built-in Helmet fallback
+            const reqPpe = getRoomRequiredPpe(room);
+            let finalDetections: PersonBox[] = stabilized.detections;
+            let ppeBoxes: PpeDetectionBox[] = [];
+            let ppeMissingSummary: Partial<Record<PpeItemId, number>> = {};
+            let ppeViolationCount = 0;
+            let ppeEngineMode: RoomTelemetry['ppeEngineMode'] = 'none';
+            let helmetWearing = 0;
+            let helmetMissing = 0;
+
+            if (reqPpe.length > 0) {
+              if (ppeModelLoaded) {
+                const srvPpe = await detectPpeOnServerApi({
+                  rtspUrl: url,
+                  requiredItems: reqPpe,
+                  persons: stabilized.detections,
+                  confidence: room.ppeConfidence ?? 0.4,
+                  srcW: bitmap.width,
+                  srcH: bitmap.height,
+                });
+                if (!cancelled && srvPpe.ok && srvPpe.persons) {
+                  finalDetections = srvPpe.persons;
+                  ppeBoxes = srvPpe.ppeBoxes || [];
+                  ppeMissingSummary = srvPpe.missingSummary || {};
+                  ppeViolationCount = srvPpe.totalViolations || 0;
+                  ppeEngineMode = 'onnx-yolo';
+                  helmetWearing = finalDetections.filter((p) => p.helmetStatus === 'wearing').length;
+                  helmetMissing = finalDetections.filter((p) => p.helmetStatus === 'missing').length;
+                }
+              } else if (reqPpe.includes('helmet')) {
+                const helmetRes = evaluateHelmetsForPersons(
+                  bitmap,
+                  bitmap.width,
+                  bitmap.height,
+                  stabilized.detections,
+                  room.helmetSensitivity ?? 0.5
+                );
+                finalDetections = helmetRes.persons.map((p) => ({
+                  ...p,
+                  ppeWearing: p.helmetStatus === 'wearing' ? (['helmet'] as PpeItemId[]) : [],
+                  ppeMissing: p.helmetStatus === 'missing' ? (['helmet'] as PpeItemId[]) : [],
+                }));
+                helmetWearing = helmetRes.wearingCount;
+                helmetMissing = helmetRes.missingCount;
+                ppeViolationCount = helmetRes.missingCount;
+                if (helmetRes.missingCount > 0) ppeMissingSummary = { helmet: helmetRes.missingCount };
+                ppeEngineMode = 'fallback-color';
+              }
+            }
+
             // Restricted Area logic: when motion is ON -> strictly requires BOTH human similarity AND movement!
             const minBoxMotionPct = Math.max(
               2.0,
@@ -935,16 +1188,16 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
             );
             const qualifiedIntruders = isArmedRestricted
               ? requireMotion
-                ? stabilized.detections.filter(
+                ? finalDetections.filter(
                     (p) => motionRes.getBoxMotionPercent(p.bbox) >= minBoxMotionPct
                   )
-                : stabilized.detections
+                : finalDetections
               : [];
 
             const avgConf =
-              stabilized.detections.length > 0
-                ? stabilized.detections.reduce((acc, p) => acc + p.score, 0) /
-                  stabilized.detections.length
+              finalDetections.length > 0
+                ? finalDetections.reduce((acc, p) => acc + p.score, 0) /
+                  finalDetections.length
                 : 0;
 
             onTelemetry(room.id, {
@@ -953,12 +1206,18 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
               outsideZoneCount: zonedAbove.outside.length,
               outsideZoneDetections: zonedAbove.outside,
               ignoredNonPersonCount: result.ignoredNonPersonCount,
-              detections: stabilized.detections,
+              detections: finalDetections,
               belowThresholdDetections: stabilized.belowThresholdDetections,
               motionDetected: needsMotionCheck ? motionRes.motionDetected : false,
               motionPercent: needsMotionCheck ? motionRes.motionPercent : 0,
               motionBoxes: needsMotionCheck ? motionRes.boxes : [],
               restrictedMovingCount: qualifiedIntruders.length,
+              helmetWearingCount: helmetWearing,
+              helmetMissingCount: helmetMissing,
+              ppeBoxes,
+              ppeViolationCount,
+              ppeMissingSummary,
+              ppeEngineMode,
               effectiveThreshold,
               sourceWidth: bitmap.width,
               sourceHeight: bitmap.height,
@@ -975,6 +1234,21 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
                 bitmap,
                 bitmap.width,
                 bitmap.height
+              );
+            }
+
+            if (reqPpe.length > 0) {
+              const violators = finalDetections.filter(
+                (p) => (p.ppeMissing && p.ppeMissing.length > 0) || p.helmetStatus === 'missing'
+              );
+              const missingKeys = Object.keys(ppeMissingSummary) as PpeItemId[];
+              maybeEmitHelmetViolationAlert(
+                violators,
+                missingKeys,
+                bitmap,
+                bitmap.width,
+                bitmap.height,
+                false
               );
             }
           }
@@ -1029,8 +1303,16 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     room.restrictedEndTime,
     room.motionDetectionEnabled,
     room.motionSensitivity,
+    room.helmetRequired,
+    room.helmetAlertEnabled,
+    room.helmetSensitivity,
+    room.ppeRequiredItems,
+    room.ppeAlertEnabled,
+    room.ppeConfidence,
+    ppeModelLoaded,
     onTelemetry,
     maybeEmitRestrictedAlert,
+    maybeEmitHelmetViolationAlert,
   ]);
 
   // 4. WEBCAM & UPLOADED VIDEO/IMAGE DETECTION LOOP
@@ -1099,6 +1381,59 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
             stabilizationLevel
           );
 
+      // Modular PPE / APD evaluation for Webcam & Upload Video/Image
+      const reqPpe = getRoomRequiredPpe(room);
+      let finalDetections: PersonBox[] = stabilized.detections;
+      let ppeBoxes: PpeDetectionBox[] = [];
+      let ppeMissingSummary: Partial<Record<PpeItemId, number>> = {};
+      let ppeViolationCount = 0;
+      let ppeEngineMode: RoomTelemetry['ppeEngineMode'] = 'none';
+      let helmetWearing = 0;
+      let helmetMissing = 0;
+
+      if (reqPpe.length > 0) {
+        if (ppeModelLoaded) {
+          const imgB64 = encodeFrameToJpegBase64(inputEl, srcW, srcH);
+          if (imgB64) {
+            const srvPpe = await detectPpeOnServerApi({
+              imageBase64: imgB64,
+              requiredItems: reqPpe,
+              persons: stabilized.detections,
+              confidence: room.ppeConfidence ?? 0.4,
+              srcW,
+              srcH,
+            });
+            if (srvPpe.ok && srvPpe.persons) {
+              finalDetections = srvPpe.persons;
+              ppeBoxes = srvPpe.ppeBoxes || [];
+              ppeMissingSummary = srvPpe.missingSummary || {};
+              ppeViolationCount = srvPpe.totalViolations || 0;
+              ppeEngineMode = 'onnx-yolo';
+              helmetWearing = finalDetections.filter((p) => p.helmetStatus === 'wearing').length;
+              helmetMissing = finalDetections.filter((p) => p.helmetStatus === 'missing').length;
+            }
+          }
+        } else if (reqPpe.includes('helmet')) {
+          const helmetRes = evaluateHelmetsForPersons(
+            inputEl,
+            srcW,
+            srcH,
+            stabilized.detections,
+            room.helmetSensitivity ?? 0.5
+          );
+          finalDetections = helmetRes.persons.map((p) => ({
+            ...p,
+            ppeWearing: p.helmetStatus === 'wearing' ? (['helmet'] as PpeItemId[]) : [],
+            ppeMissing: p.helmetStatus === 'missing' ? (['helmet'] as PpeItemId[]) : [],
+          }));
+          helmetWearing = helmetRes.wearingCount;
+          helmetMissing = helmetRes.missingCount;
+          ppeViolationCount = helmetRes.missingCount;
+          if (helmetRes.missingCount > 0) ppeMissingSummary = { helmet: helmetRes.missingCount };
+          ppeEngineMode = 'fallback-color';
+        }
+      }
+
       // Restricted Area logic: when motion is ON -> strictly requires BOTH human similarity AND movement!
       const minBoxMotionPct = Math.max(
         2.0,
@@ -1108,16 +1443,16 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
         ? requireMotion
           ? isStaticImage
             ? []
-            : stabilized.detections.filter(
+            : finalDetections.filter(
                 (p) => motionRes.getBoxMotionPercent(p.bbox) >= minBoxMotionPct
               )
-          : stabilized.detections
+          : finalDetections
         : [];
 
       const avgConf =
-        stabilized.detections.length > 0
-          ? stabilized.detections.reduce((acc, p) => acc + p.score, 0) /
-            stabilized.detections.length
+        finalDetections.length > 0
+          ? finalDetections.reduce((acc, p) => acc + p.score, 0) /
+            finalDetections.length
           : 0;
 
       onTelemetry(room.id, {
@@ -1126,12 +1461,18 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
         outsideZoneCount: zonedAbove.outside.length,
         outsideZoneDetections: zonedAbove.outside,
         ignoredNonPersonCount: result.ignoredNonPersonCount,
-        detections: stabilized.detections,
+        detections: finalDetections,
         belowThresholdDetections: stabilized.belowThresholdDetections,
         motionDetected: needsMotionCheck ? motionRes.motionDetected : false,
         motionPercent: needsMotionCheck ? motionRes.motionPercent : 0,
         motionBoxes: needsMotionCheck ? motionRes.boxes : [],
         restrictedMovingCount: qualifiedIntruders.length,
+        helmetWearingCount: helmetWearing,
+        helmetMissingCount: helmetMissing,
+        ppeBoxes,
+        ppeViolationCount,
+        ppeMissingSummary,
+        ppeEngineMode,
         effectiveThreshold,
         sourceWidth: srcW,
         sourceHeight: srcH,
@@ -1149,6 +1490,14 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           srcW,
           srcH
         );
+      }
+
+      if (reqPpe.length > 0) {
+        const violators = finalDetections.filter(
+          (p) => (p.ppeMissing && p.ppeMissing.length > 0) || p.helmetStatus === 'missing'
+        );
+        const missingKeys = Object.keys(ppeMissingSummary) as PpeItemId[];
+        maybeEmitHelmetViolationAlert(violators, missingKeys, inputEl, srcW, srcH, isStaticImage);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal menjalankan deteksi AI';
@@ -1170,8 +1519,16 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     room.restrictedEndTime,
     room.motionDetectionEnabled,
     room.motionSensitivity,
+    room.helmetRequired,
+    room.helmetAlertEnabled,
+    room.helmetSensitivity,
+    room.ppeRequiredItems,
+    room.ppeAlertEnabled,
+    room.ppeConfidence,
+    ppeModelLoaded,
     onTelemetry,
     maybeEmitRestrictedAlert,
+    maybeEmitHelmetViolationAlert,
   ]);
 
   useEffect(() => {
@@ -1263,6 +1620,11 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           Date.now() +
           (room.isRestrictedArea ? 7000 + i * 9000 : 4500 + ((i * 2300 + seed * 1700) % 11000)),
         shirtColor: palette[(i + seed) % palette.length],
+        hasHelmet: (i + seed) % 3 !== 0,
+        helmetColorHex:
+          (i + seed) % 3 === 1 ? '#facc15' : (i + seed) % 2 === 0 ? '#f8fafc' : '#38bdf8',
+        helmetColorName:
+          (i + seed) % 3 === 1 ? 'Kuning' : (i + seed) % 2 === 0 ? 'Putih' : 'Biru',
       };
     });
 
@@ -1367,17 +1729,58 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           ctx.roundRect(cx - 12, p.y + 28 + bob, 24, 38, 8);
           ctx.fill();
 
+          const demoReqPpe = getRoomRequiredPpe(room);
+          // Draw safety hard-hat, goggles, hi-vis vest, mask in Demo mode when selected
+          if (demoReqPpe.includes('vest') && p.hasHelmet) {
+            ctx.fillStyle = '#a3e635';
+            ctx.fillRect(cx - 12, p.y + 30 + bob, 24, 34);
+            ctx.fillStyle = '#e2e8f0';
+            ctx.fillRect(cx - 12, p.y + 42 + bob, 24, 4);
+            ctx.fillRect(cx - 12, p.y + 52 + bob, 24, 4);
+          }
+
           ctx.fillStyle = '#e2e8f0';
           ctx.beginPath();
           ctx.arc(cx, headY, 10, 0, Math.PI * 2);
           ctx.fill();
+
+          if (demoReqPpe.includes('glasses') && p.hasHelmet) {
+            ctx.fillStyle = '#38bdf8';
+            ctx.fillRect(cx - 8, headY - 2, 16, 4.5);
+          }
+          if (demoReqPpe.includes('mask') && p.hasHelmet) {
+            ctx.fillStyle = '#f8fafc';
+            ctx.fillRect(cx - 6, headY + 3, 12, 5);
+          }
+          if (demoReqPpe.includes('helmet') && p.hasHelmet) {
+            ctx.fillStyle = p.helmetColorHex || '#facc15';
+            ctx.beginPath();
+            ctx.arc(cx, headY - 2, 11.5, Math.PI, 0);
+            ctx.closePath();
+            ctx.fill();
+            ctx.fillRect(cx - 14, headY - 3, 28, 3.5);
+          }
         }
 
+        const demoReqPpeForBox = getRoomRequiredPpe(room);
         if (p.score >= effectiveThreshold) {
           activeBoxes.push({
             id: activeBoxes.length + 1,
             bbox: [p.x - 4, p.y + bob, p.w + 8, p.h + 4],
             score: p.score,
+            ...(demoReqPpeForBox.length > 0
+              ? {
+                  ppeWearing: p.hasHelmet ? demoReqPpeForBox : [],
+                  ppeMissing: p.hasHelmet ? [] : demoReqPpeForBox,
+                  ...(demoReqPpeForBox.includes('helmet')
+                    ? {
+                        helmetStatus: p.hasHelmet ? 'wearing' : 'missing',
+                        helmetColor: p.hasHelmet ? p.helmetColorName || 'Kuning' : undefined,
+                        helmetScore: p.hasHelmet ? 0.92 : 0.08,
+                      }
+                    : {}),
+                }
+              : {}),
           });
         } else {
           belowBoxes.push({
@@ -1427,6 +1830,20 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
         ? Number(Math.min(45, demoMotionBoxes.length * 4.8).toFixed(1))
         : 0;
 
+      const demoReqPpe = getRoomRequiredPpe(room);
+      const demoHelmetWearing = demoReqPpe.length > 0
+        ? zonedAbove.inside.filter((p) => (p.ppeMissing?.length ?? 0) === 0).length
+        : 0;
+      const demoHelmetMissingList = demoReqPpe.length > 0
+        ? zonedAbove.inside.filter((p) => (p.ppeMissing?.length ?? 0) > 0)
+        : [];
+      const demoMissingSummary: Partial<Record<PpeItemId, number>> = {};
+      for (const viol of demoHelmetMissingList) {
+        for (const it of viol.ppeMissing ?? []) {
+          demoMissingSummary[it] = (demoMissingSummary[it] || 0) + 1;
+        }
+      }
+
       onTelemetry(room.id, {
         personCount: zonedAbove.inside.length,
         rawPersonCount: zonedAbove.inside.length,
@@ -1439,6 +1856,12 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
         motionPercent: demoMotionPercent,
         motionBoxes: demoMotionBoxes,
         restrictedMovingCount: isArmedRestricted ? zonedAbove.inside.length : 0,
+        helmetWearingCount: demoHelmetWearing,
+        helmetMissingCount: demoHelmetMissingList.length,
+        ppeBoxes: [],
+        ppeViolationCount: demoHelmetMissingList.length,
+        ppeMissingSummary: demoMissingSummary,
+        ppeEngineMode: demoReqPpe.length > 0 ? 'demo' : 'none',
         effectiveThreshold,
         sourceWidth: W,
         sourceHeight: H,
@@ -1460,6 +1883,22 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           snapCanvas ?? undefined,
           W,
           H
+        );
+      }
+
+      if (demoReqPpe.length > 0) {
+        let snapCanvas = demoCanvasRef.current;
+        if (!liveViewOpen && demoHelmetMissingList.length > 0) {
+          snapCanvas = document.createElement('canvas');
+          stepSimulation(wallNow, performance.now(), snapCanvas);
+        }
+        maybeEmitHelmetViolationAlert(
+          demoHelmetMissingList,
+          Object.keys(demoMissingSummary) as PpeItemId[],
+          snapCanvas ?? undefined,
+          W,
+          H,
+          false
         );
       }
     };
@@ -1498,6 +1937,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     showBoxes,
     onTelemetry,
     maybeEmitRestrictedAlert,
+    maybeEmitHelmetViolationAlert,
   ]);
 
   const handleFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1601,6 +2041,8 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           ? 'border-cyan-400 ring-2 ring-cyan-400/60 shadow-lg shadow-cyan-950/40'
           : isIntrusionActive
           ? 'border-rose-500 ring-2 ring-rose-500/40 shadow-lg shadow-rose-950/50'
+          : isHelmetViolationActive
+          ? 'border-amber-500 ring-2 ring-amber-500/45 shadow-lg shadow-amber-950/50'
           : isMotionActive
           ? 'border-orange-500 ring-2 ring-orange-500/35 shadow-lg shadow-orange-950/40'
           : occ.level === 'full'
@@ -1645,6 +2087,130 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          <div ref={ppeMenuRef} className="relative inline-flex">
+            <CompactTip
+              label={
+                ppeActive
+                  ? `Wajib APD Aktif (${requiredPpe.map((i) => PPE_ITEM_META[i].shortLabel).join(', ')}) — klik untuk pilih/disable`
+                  : 'Pilih Wajib APD / K3 (Helm, Kacamata, Rompi, Masker, Sarung Tangan)'
+              }
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setZoneMenuOpen(false);
+                  setPpeMenuOpen((v) => !v);
+                }}
+                className={`${
+                  compactHeader ? 'p-1.5' : 'px-2 py-1'
+                } rounded-lg text-[11px] font-medium flex items-center gap-1 border transition ${
+                  isHelmetViolationActive
+                    ? 'bg-amber-500/25 text-amber-200 border-amber-400/70 animate-pulse'
+                    : ppeActive
+                    ? 'bg-amber-500/15 text-amber-200 border-amber-500/40 hover:bg-amber-500/25'
+                    : 'bg-slate-800/90 text-slate-400 border-slate-700 hover:text-white hover:bg-slate-700'
+                }`}
+              >
+                <HardHat className="w-3.5 h-3.5" />
+                {!compactHeader && (
+                  <>
+                    <span>{ppeActive ? `APD (${requiredPpe.length})` : 'APD'}</span>
+                    <ChevronDown className="w-3 h-3 opacity-75" />
+                  </>
+                )}
+              </button>
+            </CompactTip>
+
+            {ppeMenuOpen && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute right-0 top-full mt-1.5 w-56 rounded-xl bg-surface-950 border border-slate-700 shadow-2xl z-40 overflow-hidden text-xs"
+              >
+                <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-200">Wajib APD Area Ini</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold border ${
+                      ppeModelLoaded
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    {ppeModelLoaded ? 'ONNX AI' : 'Fallback'}
+                  </span>
+                </div>
+
+                <div className="p-1.5 space-y-1">
+                  {ALL_PPE_ITEMS.map((itemId) => {
+                    const meta = PPE_ITEM_META[itemId];
+                    const checked = requiredPpe.includes(itemId);
+                    return (
+                      <button
+                        key={itemId}
+                        type="button"
+                        onClick={() => {
+                          const next = checked
+                            ? requiredPpe.filter((x) => x !== itemId)
+                            : [...requiredPpe, itemId];
+                          onUpdateRoomPpe(room.id, next);
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-lg text-left text-[11px] font-medium flex items-center justify-between gap-2 transition ${
+                          checked
+                            ? 'bg-amber-500/15 text-amber-200'
+                            : 'text-slate-300 hover:bg-slate-800'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: checked ? meta.color : '#64748b' }}
+                          />
+                          {meta.label}
+                        </span>
+                        {checked && <Check className="w-3.5 h-3.5 text-amber-300 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {!ppeModelLoaded && requiredPpe.some((i) => i !== 'helmet') && (
+                  <div className="px-2.5 py-2 border-t border-amber-500/25 bg-amber-950/30 space-y-1.5">
+                    <p className="text-[10px] text-amber-200 leading-snug">
+                      Kacamata, Rompi, Masker & Sarung Tangan butuh model AI ONNX di server (belum diunduh).
+                    </p>
+                    {onOpenPpeModelManager && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPpeMenuOpen(false);
+                          onOpenPpeModelManager();
+                        }}
+                        className="w-full py-1 px-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[10px] font-bold transition"
+                      >
+                        Download Model ONNX →
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {ppeActive && (
+                  <div className="p-1.5 border-t border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUpdateRoomPpe(room.id, []);
+                        setPpeMenuOpen(false);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11px] font-semibold text-rose-300 hover:bg-rose-500/15 flex items-center gap-2 transition"
+                    >
+                      <Ban className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                      <span>Disable Semua APD</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           {room.isRestrictedArea && (
             <CompactTip
               label={
@@ -1927,6 +2493,11 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
                     <ShieldAlert className="w-3.5 h-3.5" />
                     INTRUSI TERDETEKSI ({restrictedMovingCount} ORANG BERGERAK)
                   </span>
+                ) : isHelmetViolationActive ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/25 border border-amber-400/65 text-amber-200 text-xs font-bold animate-pulse">
+                    <HardHat className="w-3.5 h-3.5" />
+                    PELANGGARAN APD ({helmetMissingCount} ORANG)
+                  </span>
                 ) : isMotionActive ? (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-orange-500/25 border border-orange-500/60 text-orange-200 text-xs font-bold animate-pulse">
                     <Activity className="w-3.5 h-3.5" />
@@ -1935,7 +2506,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
                 ) : (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] font-medium">
                     <ShieldCheck className="w-3.5 h-3.5" />
-                    AI Deteksi Latar Aktif{motionEnabled ? ' + Gerakan' : ''}
+                    AI Deteksi Latar Aktif{motionEnabled ? ' + Gerakan' : ''}{ppeActive ? ` + Wajib APD (${requiredPpe.length})` : ''}
                   </span>
                 )}
               </div>
@@ -2033,14 +2604,24 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
             />
           )}
 
-          {/* Intrusion or Motion Flashing Banner inside Live View */}
+          {/* Intrusion, Helmet Violation, or Motion Flashing Banner inside Live View */}
           {isIntrusionActive ? (
-            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-600/95 text-white text-[11px] font-bold shadow-lg animate-pulse">
+            <div className="theme-keep-dark absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-600/95 text-white text-[11px] font-bold shadow-lg animate-pulse">
               <ShieldAlert className="w-3.5 h-3.5" />
               AREA TERLARANG · {restrictedMovingCount} ORANG BERGERAK
             </div>
+          ) : isHelmetViolationActive ? (
+            <div className="theme-keep-dark absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-600/95 text-white text-[11px] font-bold shadow-lg animate-pulse">
+              <HardHat className="w-3.5 h-3.5" />
+              WAJIB APD ·{' '}
+              {missingPpeSummaryEntries.length > 0
+                ? missingPpeSummaryEntries
+                    .map(([k, n]) => `${n} TANPA ${PPE_ITEM_META[k].shortLabel.toUpperCase()}`)
+                    .join(' · ')
+                : `${helmetMissingCount} PELANGGARAN`}
+            </div>
           ) : isMotionActive ? (
-            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-orange-600/95 text-white text-[11px] font-bold shadow-lg animate-pulse">
+            <div className="theme-keep-dark absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-orange-600/95 text-white text-[11px] font-bold shadow-lg animate-pulse">
               <Activity className="w-3.5 h-3.5" />
               GERAKAN TERDETEKSI · {motionPercent}%
             </div>
@@ -2139,7 +2720,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           )}
 
           {/* Camera Name & Status Overlay in Fullscreen or Video Wall Mode */}
-          {(isSingleFullscreen || videoWallMode) && !isIntrusionActive && !isMotionActive && (
+          {(isSingleFullscreen || videoWallMode) && !isIntrusionActive && !isHelmetViolationActive && !isMotionActive && (
             <div className="theme-keep-dark absolute top-2.5 left-2.5 flex items-center gap-2 px-2.5 py-1 rounded-full bg-surface-950/85 border border-slate-700/80 backdrop-blur-sm max-w-[65%]">
               <span
                 className={`w-2 h-2 rounded-full shrink-0 ${
@@ -2287,10 +2868,16 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
               className={`px-2 py-0.5 rounded-full border text-[11px] font-semibold ${
                 isIntrusionActive
                   ? 'bg-rose-500/20 text-rose-200 border-rose-500/50'
+                  : isHelmetViolationActive
+                  ? 'bg-amber-500/20 text-amber-200 border-amber-500/50'
                   : occ.badgeClass
               }`}
             >
-              {isIntrusionActive ? 'INTRUSI' : occ.label}
+              {isIntrusionActive
+                ? 'INTRUSI'
+                : isHelmetViolationActive
+                ? `${helmetMissingCount} TANPA APD`
+                : occ.label}
             </span>
           </div>
         </div>
@@ -2310,12 +2897,22 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           <div className="flex items-center gap-1.5 text-slate-400 min-w-0">
             <EyeOff className="w-3.5 h-3.5 text-slate-500 shrink-0" />
             <span className="truncate">
-              {outsideZoneCount > 0
+              {ppeActive && !ppeModelLoaded && requiredPpe.some((i) => i !== 'helmet')
+                ? 'Model ONNX belum diunduh (buka tab Peringatan untuk download)'
+                : ppeActive && count > 0
+                ? isHelmetViolationActive
+                  ? `Pelanggaran APD: ${missingPpeSummaryEntries
+                      .map(([k, n]) => `${n} tanpa ${PPE_ITEM_META[k].shortLabel}`)
+                      .join(', ')}`
+                  : `Wajib APD (${requiredPpe.map((i) => PPE_ITEM_META[i].shortLabel).join(', ')}) · Lengkap`
+                : outsideZoneCount > 0
                 ? `${outsideZoneCount} di luar zona · ${ignoredCount} non-orang`
                 : belowCount > 0
                 ? `${belowCount} di bawah ambang · ${ignoredCount} non-orang`
                 : ignoredCount > 0
                 ? `${ignoredCount} objek non-orang diabaikan`
+                : ppeActive
+                ? `Wajib APD: ${requiredPpe.map((i) => PPE_ITEM_META[i].shortLabel).join(', ')}`
                 : 'Filter aktif: hanya orang'}
             </span>
           </div>

@@ -12,10 +12,12 @@ import {
   SlidersHorizontal,
   ShieldAlert,
   Activity,
+  HardHat,
 } from 'lucide-react';
 import type {
   CameraSourceType,
   DetectorModelBase,
+  PpeItemId,
   ReportChannelMode,
   RestrictedScheduleMode,
   RoomConfig,
@@ -23,6 +25,8 @@ import type {
 } from '../types';
 import { getSensitivityMeta } from '../services/personDetector';
 import { getMotionSensitivityMeta } from '../services/motionDetector';
+import { getHelmetSensitivityMeta } from '../services/helmetDetector';
+import { ALL_PPE_ITEMS, getRoomRequiredPpe, PPE_ITEM_META } from '../services/ppeApi';
 
 interface RoomModalProps {
   isOpen: boolean;
@@ -62,6 +66,10 @@ export const RoomModal: React.FC<RoomModalProps> = ({
   const [motionDetectionEnabled, setMotionDetectionEnabled] = useState(true);
   const [motionSensitivity, setMotionSensitivity] = useState(0.5);
   const [reportChannelMode, setReportChannelMode] = useState<ReportChannelMode>('inherit');
+  const [helmetAlertEnabled, setHelmetAlertEnabled] = useState(true);
+  const [helmetSensitivity, setHelmetSensitivity] = useState(0.5);
+  const [ppeRequiredItems, setPpeRequiredItems] = useState<PpeItemId[]>([]);
+  const [ppeConfidence, setPpeConfidence] = useState(0.4);
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
 
   const [testingRtsp, setTestingRtsp] = useState(false);
@@ -94,6 +102,11 @@ export const RoomModal: React.FC<RoomModalProps> = ({
       setMotionDetectionEnabled(initialRoom.motionDetectionEnabled ?? true);
       setMotionSensitivity(initialRoom.motionSensitivity ?? 0.5);
       setReportChannelMode(initialRoom.reportChannelMode ?? 'inherit');
+      const initialPpe = getRoomRequiredPpe(initialRoom);
+      setPpeRequiredItems(initialPpe);
+      setHelmetAlertEnabled(initialRoom.ppeAlertEnabled ?? initialRoom.helmetAlertEnabled ?? true);
+      setHelmetSensitivity(initialRoom.helmetSensitivity ?? 0.5);
+      setPpeConfidence(initialRoom.ppeConfidence ?? 0.4);
     } else {
       setName('');
       setFloor('Lantai 1');
@@ -114,6 +127,10 @@ export const RoomModal: React.FC<RoomModalProps> = ({
       setMotionDetectionEnabled(true);
       setMotionSensitivity(0.5);
       setReportChannelMode('inherit');
+      setPpeRequiredItems([]);
+      setHelmetAlertEnabled(true);
+      setHelmetSensitivity(0.5);
+      setPpeConfidence(0.4);
     }
     setTestResult(null);
 
@@ -188,7 +205,13 @@ export const RoomModal: React.FC<RoomModalProps> = ({
       restrictedModelBase,
       motionDetectionEnabled: isRestrictedArea ? motionDetectionEnabled : false,
       motionSensitivity,
-      reportChannelMode: isRestrictedArea ? reportChannelMode : 'inherit',
+      reportChannelMode: isRestrictedArea || ppeRequiredItems.length > 0 ? reportChannelMode : 'inherit',
+      helmetRequired: ppeRequiredItems.includes('helmet'),
+      helmetAlertEnabled,
+      helmetSensitivity,
+      ppeRequiredItems,
+      ppeAlertEnabled: helmetAlertEnabled,
+      ppeConfidence,
     };
 
     onSave(room);
@@ -739,6 +762,157 @@ export const RoomModal: React.FC<RoomModalProps> = ({
                 </div>
               </div>
             )}
+          </div>
+
+          {/* Modular Mandatory PPE / APD Area Configuration (Selectable Items per Area) */}
+          <div
+            className={`p-3.5 rounded-xl border space-y-3 transition ${
+              ppeRequiredItems.length > 0
+                ? 'bg-amber-950/20 border-amber-500/45'
+                : 'bg-surface-950 border-slate-800'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <HardHat
+                  className={`w-4 h-4 shrink-0 ${
+                    ppeRequiredItems.length > 0 ? 'text-amber-400' : 'text-slate-400'
+                  }`}
+                />
+                <div>
+                  <label className="text-xs font-semibold text-slate-200 block">
+                    Area Wajib APD / K3 (Pilih APD Sesuai Kebutuhan)
+                  </label>
+                  <p className="text-[11px] text-slate-400">
+                    Centang APD yang wajib dipakai di area ini (memakai model AI ONNX YOLO di server untuk Kacamata, Rompi, Masker, Sarung Tangan & Helm)
+                  </p>
+                </div>
+              </div>
+              {ppeRequiredItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPpeRequiredItems([]);
+                  }}
+                  className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-300 shrink-0"
+                >
+                  Matikan Semua
+                </button>
+              )}
+            </div>
+
+            {/* Selectable PPE Chips */}
+            <div className="flex flex-wrap gap-1.5">
+              {ALL_PPE_ITEMS.map((itemId) => {
+                const meta = PPE_ITEM_META[itemId];
+                const checked = ppeRequiredItems.includes(itemId);
+                return (
+                  <button
+                    key={itemId}
+                    type="button"
+                    onClick={() => {
+                      const next = checked
+                        ? ppeRequiredItems.filter((x) => x !== itemId)
+                        : [...ppeRequiredItems, itemId];
+                      setPpeRequiredItems(next);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition ${
+                      checked
+                        ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                        : 'bg-surface-900 border-slate-700 text-slate-400 hover:text-white hover:border-slate-600'
+                    }`}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full"
+                      style={{ backgroundColor: checked ? meta.color : '#64748b' }}
+                    />
+                    {meta.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {ppeRequiredItems.length > 0 && (() => {
+              const hMeta = getHelmetSensitivityMeta(helmetSensitivity);
+              return (
+                <div className="space-y-2.5 pt-2 border-t border-amber-500/20 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 cursor-pointer text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={helmetAlertEnabled}
+                        onChange={(e) => setHelmetAlertEnabled(e.target.checked)}
+                        className="rounded accent-amber-500"
+                      />
+                      Bunyikan Alarm, Pop-up & Kirim Screenshot saat Pelanggaran APD
+                    </label>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-300">
+                        Ambang Akurasi AI ONNX APD:{' '}
+                        <strong className="text-amber-300 font-mono">
+                          ≥{Math.round(ppeConfidence * 100)}%
+                        </strong>
+                      </span>
+                      <span className="text-[10px] text-slate-400">
+                        Turunkan jika APD jarak jauh / cahaya redup
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.2}
+                      max={0.8}
+                      step={0.05}
+                      value={ppeConfidence}
+                      onChange={(e) => setPpeConfidence(Number(e.target.value))}
+                      className="w-full accent-amber-500"
+                    />
+                  </div>
+
+                  {ppeRequiredItems.includes('helmet') && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400 text-[11px]">
+                          Sensitivitas Fallback Helm (jika model ONNX belum diunduh):{' '}
+                          <strong className="text-amber-300 font-mono">
+                            {Math.round(helmetSensitivity * 100)}%
+                          </strong>
+                        </span>
+                        <span className="text-[10px] text-amber-200">{hMeta.label}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.2}
+                        max={0.8}
+                        step={0.05}
+                        value={helmetSensitivity}
+                        onChange={(e) => setHelmetSensitivity(Number(e.target.value))}
+                        className="w-full accent-amber-500"
+                      />
+                    </div>
+                  )}
+
+                  {!isRestrictedArea && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-amber-500/15">
+                      <span className="text-slate-300">Kirim Screenshot Laporan Pelanggaran APD:</span>
+                      <select
+                        value={reportChannelMode}
+                        onChange={(e) => setReportChannelMode(e.target.value as ReportChannelMode)}
+                        className="px-2.5 py-1.5 rounded-lg bg-surface-900 border border-slate-700 text-xs text-slate-200 focus:outline-none focus:border-amber-400"
+                      >
+                        <option value="inherit">Ikuti Default (Menu Peringatan)</option>
+                        <option value="telegram">Telegram Saja</option>
+                        <option value="whatsapp">WhatsApp (WA) Saja</option>
+                        <option value="both">WhatsApp + Telegram</option>
+                        <option value="none">Jangan Kirim Otomatis</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">

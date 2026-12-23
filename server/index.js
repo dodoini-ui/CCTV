@@ -5,6 +5,7 @@ import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, networkInterfaces } from 'node:os';
 import path from 'node:path';
+import { createPpeEngine, PPE_MODEL_PRESETS } from './ppeEngine.js';
 
 // Works cleanly in both native ESM (`node server/index.js`) and esbuild CJS (`server.cjs`)
 const ENTRY_DIR = process.env.ROOMSIGHT_APP_DIR
@@ -194,6 +195,8 @@ let usersStore = loadUsers();
 let sessionsStore = loadSessions();
 let globalConfigStore = loadGlobalConfig();
 let userPrefsStore = loadUserPrefs();
+const ppeEngine = createPpeEngine(DATA_DIR);
+ppeEngine.init().catch(() => undefined);
 
 function extractToken(req) {
   const auth = req.headers.authorization;
@@ -750,6 +753,128 @@ app.put('/api/preferences/me', requireAuth, (req, res) => {
   return res.json({ ok: true, prefs: next });
 });
 
+// ============================================================================
+// Server-Side ONNX YOLO PPE / APD Detection Engine Endpoints
+// ============================================================================
+app.get('/api/ppe/status', requireAuth, (_req, res) => {
+  return res.json({ ok: true, ...ppeEngine.getStatus() });
+});
+
+app.post('/api/ppe/download-preset', requireAuth, (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat mengunduh model AI server.' });
+  }
+  const { presetId, customUrl, modelName } = req.body || {};
+  let url = '';
+  let fileName = '';
+  let displayName = '';
+
+  if (presetId) {
+    const found = PPE_MODEL_PRESETS.find((p) => p.id === presetId);
+    if (!found) {
+      return res.status(400).json({ ok: false, error: 'Preset model PPE tidak ditemukan.' });
+    }
+    url = found.url;
+    fileName = found.fileName;
+    displayName = found.name;
+  } else if (typeof customUrl === 'string' && /^https?:\/\/.+/i.test(customUrl.trim())) {
+    url = customUrl.trim();
+    const urlBase = url.split('?')[0].split('/').pop() || 'custom-ppe.onnx';
+    fileName = urlBase.endsWith('.onnx') ? urlBase : 'custom-ppe.onnx';
+    displayName = (typeof modelName === 'string' && modelName.trim()) || fileName;
+  } else {
+    return res.status(400).json({ ok: false, error: 'Pilih preset model atau masukkan URL .onnx yang valid.' });
+  }
+
+  // Start async download so the client can poll live progress via /api/ppe/status
+  ppeEngine.downloadModel(url, fileName, displayName, presetId || null).catch((err) => {
+    console.warn('[PPE ONNX] Download failed:', err instanceof Error ? err.message : err);
+  });
+
+  return res.json({ ok: true, message: 'Unduhan model ONNX PPE dimulai.' });
+});
+
+app.post(
+  '/api/ppe/upload-model',
+  requireAuth,
+  express.raw({ type: 'application/octet-stream', limit: '220mb' }),
+  async (req, res) => {
+    if (req.authUser.role === 'viewer') {
+      return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat mengunggah model AI.' });
+    }
+    try {
+      const buf = req.body;
+      if (!Buffer.isBuffer(buf) || buf.length < 1024) {
+        return res.status(400).json({ ok: false, error: 'File model ONNX kosong atau tidak valid.' });
+      }
+      const rawName = decodeURIComponent(String(req.headers['x-model-name'] || 'custom-ppe.onnx'));
+      const meta = await ppeEngine.saveUploadedModel(buf, rawName);
+      return res.json({ ok: true, meta, status: ppeEngine.getStatus() });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal memuat model ONNX yang diunggah.',
+      });
+    }
+  }
+);
+
+app.delete('/api/ppe/model', requireAuth, (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat menghapus model AI.' });
+  }
+  ppeEngine.removeActiveModel();
+  return res.json({ ok: true, status: ppeEngine.getStatus() });
+});
+
+app.post('/api/ppe/detect', requireAuth, async (req, res) => {
+  try {
+    const {
+      rtspUrl,
+      imageBase64,
+      requiredItems = [],
+      persons = [],
+      confidence = 0.4,
+      srcW = 0,
+      srcH = 0,
+    } = req.body || {};
+
+    let jpegBuffer = null;
+
+    // Zero-upload fast path: reuse latest in-memory JPEG frame directly from the RTSP Worker Pool!
+    if (typeof rtspUrl === 'string' && rtspUrl.trim()) {
+      const worker = workerPool.get(rtspUrl.trim());
+      if (worker && worker.latestFrame) {
+        jpegBuffer = worker.latestFrame;
+      }
+    }
+
+    if (!jpegBuffer && typeof imageBase64 === 'string' && imageBase64.length > 32) {
+      const clean = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+      jpegBuffer = Buffer.from(clean, 'base64');
+    }
+
+    if (!jpegBuffer) {
+      return res.status(400).json({ ok: false, engine: 'none', error: 'Frame gambar belum tersedia.' });
+    }
+
+    const result = await ppeEngine.detectJpeg(jpegBuffer, {
+      requiredItems: Array.isArray(requiredItems) ? requiredItems : [],
+      persons: Array.isArray(persons) ? persons : [],
+      confidence: Number(confidence) || 0.4,
+      targetSrcW: Number(srcW) || 0,
+      targetSrcH: Number(srcH) || 0,
+    });
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      engine: 'none',
+      error: err instanceof Error ? err.message : 'Terjadi kesalahan saat deteksi APD.',
+    });
+  }
+});
+
 /**
  * Stop an active RTSP worker immediately when a room camera is paused/deleted.
  */
@@ -1197,14 +1322,26 @@ app.post('/api/alerts/send-report', async (req, res) => {
       typeof alert.maxConfidence === 'number' && alert.maxConfidence > 0
         ? `${Math.round(alert.maxConfidence * 100)}%`
         : '-';
+    const isHelmetAlert = alert.kind === 'helmet' || alert.kind === 'ppe';
+    const missingLabel =
+      Array.isArray(alert.missingPpeItems) && alert.missingPpeItems.length > 0
+        ? alert.missingPpeItems.join(', ').toUpperCase()
+        : 'HELM KERJA';
     const caption =
       alert.caption ||
-      [
-        '⚠️ PERINGATAN RESTRICTED AREA',
-        `Lokasi: ${alert.roomName || 'Area Terlarang'}${alert.floor ? ` (${alert.floor})` : ''}`,
-        `Terdeteksi: ${alert.personCount ?? 1} orang bergerak (kemiripan ${confStr})`,
-        `Waktu: ${timeStr}`,
-      ].join('\n');
+      (isHelmetAlert
+        ? [
+            '🦺 PERINGATAN WAJIB APD / K3',
+            `Lokasi: ${alert.roomName || 'Area Wajib APD'}${alert.floor ? ` (${alert.floor})` : ''}`,
+            `Pelanggaran: ${alert.personCount ?? 1} orang TANPA ${missingLabel}`,
+            `Waktu: ${timeStr}`,
+          ].join('\n')
+        : [
+            '⚠️ PERINGATAN RESTRICTED AREA',
+            `Lokasi: ${alert.roomName || 'Area Terlarang'}${alert.floor ? ` (${alert.floor})` : ''}`,
+            `Terdeteksi: ${alert.personCount ?? 1} orang bergerak (kemiripan ${confStr})`,
+            `Waktu: ${timeStr}`,
+          ].join('\n'));
 
     const imageInfo = decodeDataUrl(alert.snapshotDataUrl);
     const results = {};

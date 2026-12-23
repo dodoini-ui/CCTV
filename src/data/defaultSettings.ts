@@ -14,6 +14,10 @@ export const DEFAULT_ALERT_REPORT_SETTINGS: AlertReportSettings = {
   waTarget: '',
   waPhoneNumberId: '',
   waWebhookUrl: '',
+  alarmSoundMode: 'default',
+  customAlarmDataUrl: null,
+  customAlarmFileName: null,
+  alarmVolume: 0.85,
 };
 
 export function loadSavedAlertReportSettings(): AlertReportSettings {
