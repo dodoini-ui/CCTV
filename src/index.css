@@ -1,0 +1,519 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* =========================================================
+   1. DARK THEME (Default — kept exactly as original)
+   ========================================================= */
+:root,
+[data-theme='dark'] {
+  --surface-950: 9 13 22;
+  --surface-900: 15 22 36;
+  --surface-800: 22 32 51;
+  --surface-700: 31 45 69;
+  color-scheme: dark;
+}
+
+/* =========================================================
+   2. LIGHT THEME (Pure white background + solid crisp colors)
+   ========================================================= */
+[data-theme='light'] {
+  --surface-950: 255 255 255;
+  --surface-900: 255 255 255;
+  --surface-800: 241 245 249;
+  --surface-700: 203 213 225;
+  color-scheme: light;
+}
+
+/* =========================================================
+   3. CYBERPUNK 2077 HUD THEME (Cyber Yellow + Electric Cyan + Crimson)
+   ========================================================= */
+[data-theme='cyberpunk'] {
+  --surface-950: 5 6 8;
+  --surface-900: 14 16 23;
+  --surface-800: 22 25 36;
+  --surface-700: 42 46 66;
+  --cp-yellow: #f3e600;
+  --cp-yellow-rgb: 243 230 0;
+  --cp-cyan: #04daf6;
+  --cp-cyan-rgb: 4 218 246;
+  --cp-red: #ff003c;
+  --cp-red-rgb: 255 0 60;
+  --cp-intensity: 1;
+  --cp-glow-sm: 10px;
+  --cp-glow-md: 18px;
+  --cp-glow-lg: 28px;
+  color-scheme: dark;
+}
+
+@layer base {
+  body {
+    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background-color: rgb(var(--surface-950));
+    color: #f1f5f9;
+    transition: background-color 200ms ease, color 200ms ease;
+  }
+}
+
+/* Keep dark tooltip pills always crisp solid dark in every theme */
+.theme-keep-dark {
+  background-color: #020617 !important;
+  color: #ffffff !important;
+  border-color: #334155 !important;
+}
+
+/* =========================================================
+   LIGHT MODE — Pure White Canvas + Solid High-Contrast UI
+   ========================================================= */
+[data-theme='light'] body {
+  background-color: #ffffff;
+  color: #0f172a;
+}
+
+[data-theme='light'] header {
+  background-color: #ffffff !important;
+  border-bottom: 1px solid #cbd5e1 !important;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+}
+
+/* Solid White Cards & Columns with crisp solid borders */
+[data-theme='light'] .bg-surface-900,
+[data-theme='light'] .bg-surface-900\/95,
+[data-theme='light'] .bg-surface-900\/90,
+[data-theme='light'] .bg-surface-900\/85,
+[data-theme='light'] .bg-surface-900\/80 {
+  background-color: #ffffff !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+[data-theme='light'] .bg-surface-950,
+[data-theme='light'] .bg-surface-950\/95,
+[data-theme='light'] .bg-surface-950\/90,
+[data-theme='light'] .bg-surface-950\/85,
+[data-theme='light'] .bg-surface-950\/80,
+[data-theme='light'] .bg-surface-950\/70,
+[data-theme='light'] .bg-surface-950\/60,
+[data-theme='light'] .bg-surface-950\/50 {
+  background-color: #f8fafc !important;
+}
+
+[data-theme='light'] .min-h-screen.bg-surface-950 {
+  background-color: #ffffff !important;
+}
+
+/* Solid Closed Camera Tile */
+[data-theme='light'] .from-surface-950\/90 {
+  --tw-gradient-from: #f8fafc var(--tw-gradient-from-position);
+  --tw-gradient-to: rgb(248 250 252 / 0) var(--tw-gradient-to-position);
+  --tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to);
+}
+[data-theme='light'] .to-slate-950 {
+  --tw-gradient-to: #f1f5f9 var(--tw-gradient-to-position);
+}
+
+/* Solid Text Colors (pure crisp ink on white) */
+[data-theme='light'] .text-white:not(.theme-keep-dark):not(.theme-keep-dark *):not(.bg-rose-500):not(.bg-rose-600):not(.bg-rose-600\/95):not(.bg-orange-500):not(.bg-orange-600\/95):not(.bg-violet-500):not(.bg-cyan-500):not(.bg-slate-700) {
+  color: #0f172a;
+}
+
+[data-theme='light'] .text-slate-100:not(.theme-keep-dark):not(.theme-keep-dark *) {
+  color: #0f172a;
+}
+[data-theme='light'] .text-slate-200:not(.theme-keep-dark):not(.theme-keep-dark *) {
+  color: #0f172a;
+}
+[data-theme='light'] .text-slate-300:not(.theme-keep-dark):not(.theme-keep-dark *) {
+  color: #1e293b;
+}
+[data-theme='light'] .text-slate-400:not(.theme-keep-dark):not(.theme-keep-dark *) {
+  color: #334155;
+}
+[data-theme='light'] .text-slate-500:not(.theme-keep-dark):not(.theme-keep-dark *) {
+  color: #475569;
+}
+[data-theme='light'] .text-slate-600:not(.theme-keep-dark):not(.theme-keep-dark *) {
+  color: #475569;
+}
+
+/* Solid Borders & Table Dividers */
+[data-theme='light'] .border-slate-800,
+[data-theme='light'] .border-slate-800\/80,
+[data-theme='light'] .border-slate-800\/90,
+[data-theme='light'] .border-slate-700,
+[data-theme='light'] .border-slate-700\/80,
+[data-theme='light'] .border-slate-700\/90,
+[data-theme='light'] .divide-slate-800\/80 > :not([hidden]) ~ :not([hidden]),
+[data-theme='light'] .divide-slate-800\/70 > :not([hidden]) ~ :not([hidden]) {
+  border-color: #cbd5e1;
+}
+
+/* Solid Table Header & Rows */
+[data-theme='light'] table thead {
+  background-color: #e2e8f0 !important;
+  color: #0f172a !important;
+}
+[data-theme='light'] table tbody {
+  background-color: #ffffff !important;
+}
+[data-theme='light'] table tbody tr:hover {
+  background-color: #f1f5f9 !important;
+}
+
+/* Solid Inputs & Selects */
+[data-theme='light'] input[type='text'],
+[data-theme='light'] input[type='number'],
+[data-theme='light'] input[type='time'],
+[data-theme='light'] select {
+  background-color: #ffffff !important;
+  border-color: #94a3b8 !important;
+  color: #0f172a !important;
+}
+
+/* Solid Neutral Buttons & Progress Track */
+[data-theme='light'] .bg-slate-800:not(.theme-keep-dark),
+[data-theme='light'] .bg-slate-800\/80:not(.theme-keep-dark),
+[data-theme='light'] .bg-slate-800\/90:not(.theme-keep-dark) {
+  background-color: #e2e8f0;
+  color: #0f172a;
+}
+[data-theme='light'] .bg-slate-700,
+[data-theme='light'] .bg-slate-700\/80 {
+  background-color: #0f172a !important;
+  color: #ffffff !important;
+}
+[data-theme='light'] .bg-slate-900:not(.theme-keep-dark),
+[data-theme='light'] .bg-slate-950:not(.theme-keep-dark) {
+  background-color: #f1f5f9;
+}
+
+/* Solid Accent Colors for Icons, Badges, Active Tabs, & KPI Tiles */
+[data-theme='light'] .bg-cyan-500 {
+  background-color: #0284c7 !important;
+  color: #ffffff !important;
+}
+[data-theme='light'] .bg-cyan-500:hover {
+  background-color: #0369a1 !important;
+}
+[data-theme='light'] .bg-cyan-500\/20,
+[data-theme='light'] .bg-cyan-500\/15,
+[data-theme='light'] .bg-cyan-500\/10 {
+  background-color: #0284c7 !important;
+  border-color: #0284c7 !important;
+  color: #ffffff !important;
+}
+[data-theme='light'] .bg-cyan-500\/20 *,
+[data-theme='light'] .bg-cyan-500\/15 *,
+[data-theme='light'] .bg-cyan-500\/10 * {
+  color: #ffffff !important;
+}
+[data-theme='light'] .text-cyan-400,
+[data-theme='light'] .text-cyan-300,
+[data-theme='light'] .text-cyan-200 {
+  color: #0284c7;
+}
+
+[data-theme='light'] .bg-emerald-500\/20,
+[data-theme='light'] .bg-emerald-500\/15,
+[data-theme='light'] .bg-emerald-500\/10 {
+  background-color: #059669 !important;
+  border-color: #059669 !important;
+  color: #ffffff !important;
+}
+[data-theme='light'] .bg-emerald-500\/20 *,
+[data-theme='light'] .bg-emerald-500\/15 *,
+[data-theme='light'] .bg-emerald-500\/10 * {
+  color: #ffffff !important;
+}
+[data-theme='light'] .text-emerald-400,
+[data-theme='light'] .text-emerald-300,
+[data-theme='light'] .text-emerald-200 {
+  color: #059669;
+}
+
+[data-theme='light'] .bg-violet-500\/15,
+[data-theme='light'] .bg-violet-500\/10 {
+  background-color: #7c3aed !important;
+  border-color: #7c3aed !important;
+  color: #ffffff !important;
+}
+[data-theme='light'] .bg-violet-500\/15 *,
+[data-theme='light'] .bg-violet-500\/10 * {
+  color: #ffffff !important;
+}
+[data-theme='light'] .text-violet-400,
+[data-theme='light'] .text-violet-300 {
+  color: #7c3aed;
+}
+
+[data-theme='light'] .bg-amber-500\/25,
+[data-theme='light'] .bg-amber-500\/20,
+[data-theme='light'] .bg-amber-500\/15,
+[data-theme='light'] .bg-amber-500\/10 {
+  background-color: #d97706 !important;
+  border-color: #d97706 !important;
+  color: #ffffff !important;
+}
+[data-theme='light'] .bg-amber-500\/25 *,
+[data-theme='light'] .bg-amber-500\/20 *,
+[data-theme='light'] .bg-amber-500\/15 *,
+[data-theme='light'] .bg-amber-500\/10 * {
+  color: #ffffff !important;
+}
+[data-theme='light'] .text-amber-400,
+[data-theme='light'] .text-amber-300,
+[data-theme='light'] .text-amber-200 {
+  color: #b45309;
+}
+
+[data-theme='light'] .bg-orange-500\/25,
+[data-theme='light'] .bg-orange-500\/20,
+[data-theme='light'] .bg-orange-500\/15 {
+  background-color: #ea580c !important;
+  border-color: #ea580c !important;
+  color: #ffffff !important;
+}
+[data-theme='light'] .bg-orange-500\/25 *,
+[data-theme='light'] .bg-orange-500\/20 *,
+[data-theme='light'] .bg-orange-500\/15 * {
+  color: #ffffff !important;
+}
+
+[data-theme='light'] .bg-rose-500\/25,
+[data-theme='light'] .bg-rose-500\/20,
+[data-theme='light'] .bg-rose-500\/15,
+[data-theme='light'] .bg-rose-500\/10 {
+  background-color: #e11d48 !important;
+  border-color: #e11d48 !important;
+  color: #ffffff !important;
+}
+[data-theme='light'] .bg-rose-500\/25 *,
+[data-theme='light'] .bg-rose-500\/20 *,
+[data-theme='light'] .bg-rose-500\/15 *,
+[data-theme='light'] .bg-rose-500\/10 * {
+  color: #ffffff !important;
+}
+[data-theme='light'] .text-rose-400,
+[data-theme='light'] .text-rose-300,
+[data-theme='light'] .text-rose-200,
+[data-theme='light'] .text-rose-100 {
+  color: #be123c;
+}
+
+[data-theme='light'] .bg-rose-950\/65,
+[data-theme='light'] .bg-rose-950\/60,
+[data-theme='light'] .bg-rose-950\/30,
+[data-theme='light'] .bg-rose-950\/25,
+[data-theme='light'] .bg-rose-950\/20,
+[data-theme='light'] .bg-rose-950\/15 {
+  background-color: #ffe4e6 !important;
+  border-color: #e11d48 !important;
+}
+
+[data-theme='light'] .bg-cyan-950\/35,
+[data-theme='light'] .bg-cyan-950\/30,
+[data-theme='light'] .bg-cyan-950\/25 {
+  background-color: #e0f2fe !important;
+  border-color: #0284c7 !important;
+}
+
+/* Keep solid Live View overlay HUD dark even in Light Mode */
+[data-theme='light'] .bg-black .bg-surface-950\/85 {
+  background-color: #0f172a !important;
+  color: #ffffff !important;
+  border-color: #334155 !important;
+}
+[data-theme='light'] .bg-black .bg-surface-950\/85 * {
+  color: #ffffff !important;
+}
+
+/* =========================================================
+   CYBERPUNK 2077 HUD MODE (Customizable Neon Colors, Intensity & Wallpaper)
+   ========================================================= */
+[data-theme='cyberpunk'] body {
+  font-family: 'Rajdhani', 'Inter', system-ui, sans-serif;
+  background-color: #050608;
+  background-image:
+    linear-gradient(rgb(var(--cp-cyan-rgb) / calc(0.05 * var(--cp-intensity))) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(var(--cp-cyan-rgb) / calc(0.05 * var(--cp-intensity))) 1px, transparent 1px),
+    radial-gradient(circle at 12% 8%, rgb(var(--cp-yellow-rgb) / calc(0.14 * var(--cp-intensity))), transparent 36%),
+    radial-gradient(circle at 88% 15%, rgb(var(--cp-cyan-rgb) / calc(0.15 * var(--cp-intensity))), transparent 38%),
+    radial-gradient(circle at 82% 88%, rgb(var(--cp-red-rgb) / calc(0.12 * var(--cp-intensity))), transparent 40%);
+  background-size: 40px 40px, 40px 40px, 100% 100%, 100% 100%, 100% 100%;
+  background-attachment: fixed;
+  color: #f8fafc;
+  letter-spacing: 0.015em;
+}
+
+/* Make root container transparent when custom cyberpunk wallpaper is active so image shines through */
+[data-theme='cyberpunk'][data-cyber-bg='on'] .min-h-screen.bg-surface-950 {
+  background-color: transparent !important;
+}
+
+/* Subtle CRT Holographic Scanlines Overlay (toggleable via data-cyber-scanlines) */
+[data-theme='cyberpunk']:not([data-cyber-scanlines='off']) body::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 60;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0) 0px,
+    rgba(0, 0, 0, 0) 3px,
+    rgba(0, 0, 0, 0.14) 4px
+  );
+}
+
+/* Sharp Angular HUD Corners instead of soft pill cards */
+[data-theme='cyberpunk'] .rounded-2xl {
+  border-radius: 3px !important;
+}
+[data-theme='cyberpunk'] .rounded-xl {
+  border-radius: 2px !important;
+}
+
+/* Cyberpunk Top Header with customizable Primary Neon stripe & glow */
+[data-theme='cyberpunk'] header {
+  background-color: rgba(5, 6, 8, 0.88) !important;
+  border-bottom: 2px solid var(--cp-yellow) !important;
+  box-shadow: 0 4px var(--cp-glow-lg) -4px rgb(var(--cp-yellow-rgb) / calc(0.42 * var(--cp-intensity)));
+}
+
+[data-theme='cyberpunk'] h1,
+[data-theme='cyberpunk'] h2,
+[data-theme='cyberpunk'] h3 {
+  font-family: 'Rajdhani', 'Share Tech Mono', monospace;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+[data-theme='cyberpunk'] .tabular-nums,
+[data-theme='cyberpunk'] .font-mono {
+  font-family: 'Share Tech Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+/* HUD Panel Borders & Left Primary Neon Accent Stripe */
+[data-theme='cyberpunk'] section.bg-surface-900\/90,
+[data-theme='cyberpunk'] section.bg-surface-900\/85,
+[data-theme='cyberpunk'] section.bg-surface-900\/80,
+[data-theme='cyberpunk'] .bg-surface-900\/95 {
+  background-color: rgba(12, 14, 22, 0.86) !important;
+  backdrop-filter: blur(8px);
+  border-color: rgb(var(--cp-cyan-rgb) / calc(0.22 + 0.25 * var(--cp-intensity))) !important;
+  box-shadow:
+    inset 3px 0 0 var(--cp-yellow),
+    0 0 var(--cp-glow-md) -8px rgb(var(--cp-cyan-rgb) / calc(0.45 * var(--cp-intensity)));
+}
+
+/* KPI Metric Glow Readouts */
+[data-theme='cyberpunk'] .text-3xl.tabular-nums {
+  color: var(--cp-cyan) !important;
+  text-shadow: 0 0 var(--cp-glow-sm) rgb(var(--cp-cyan-rgb) / calc(0.55 * var(--cp-intensity)));
+}
+
+/* Primary Buttons -> Customizable Primary Neon */
+[data-theme='cyberpunk'] .bg-cyan-500 {
+  background-color: var(--cp-yellow) !important;
+  color: #050608 !important;
+  font-weight: 700;
+  text-transform: uppercase;
+  box-shadow: 0 0 var(--cp-glow-md) rgb(var(--cp-yellow-rgb) / calc(0.45 * var(--cp-intensity)));
+}
+[data-theme='cyberpunk'] .bg-cyan-500:hover {
+  background-color: var(--cp-cyan) !important;
+  box-shadow: 0 0 var(--cp-glow-md) rgb(var(--cp-cyan-rgb) / calc(0.55 * var(--cp-intensity)));
+}
+
+/* Active Tabs & Highlighted Pills -> Primary & Secondary Neon */
+[data-theme='cyberpunk'] .bg-cyan-500\/20,
+[data-theme='cyberpunk'] .bg-cyan-500\/15 {
+  background-color: rgb(var(--cp-yellow-rgb) / 0.16) !important;
+  border-color: rgb(var(--cp-yellow-rgb) / calc(0.35 + 0.35 * var(--cp-intensity))) !important;
+  color: var(--cp-yellow) !important;
+  box-shadow: 0 0 var(--cp-glow-sm) rgb(var(--cp-yellow-rgb) / calc(0.28 * var(--cp-intensity)));
+}
+
+[data-theme='cyberpunk'] .text-cyan-400,
+[data-theme='cyberpunk'] .text-cyan-300 {
+  color: var(--cp-cyan);
+}
+[data-theme='cyberpunk'] .text-cyan-200 {
+  color: var(--cp-yellow);
+}
+
+/* Customizable Alert Neon for Restricted & Intrusion States */
+[data-theme='cyberpunk'] .bg-rose-500,
+[data-theme='cyberpunk'] .bg-rose-600\/95 {
+  background-color: var(--cp-red) !important;
+  box-shadow: 0 0 var(--cp-glow-md) rgb(var(--cp-red-rgb) / calc(0.55 * var(--cp-intensity)));
+}
+[data-theme='cyberpunk'] .border-rose-500,
+[data-theme='cyberpunk'] .border-rose-500\/80 {
+  border-color: var(--cp-red) !important;
+}
+
+/* Segmented Cyberpunk Progress Bars */
+[data-theme='cyberpunk'] .h-2 > .bg-emerald-400,
+[data-theme='cyberpunk'] .h-2 > .bg-amber-400 {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--cp-yellow),
+    var(--cp-yellow) 6px,
+    rgb(var(--cp-yellow-rgb) / 0.65) 6px,
+    rgb(var(--cp-yellow-rgb) / 0.65) 10px
+  ) !important;
+  box-shadow: 0 0 var(--cp-glow-sm) rgb(var(--cp-yellow-rgb) / calc(0.55 * var(--cp-intensity)));
+}
+[data-theme='cyberpunk'] .h-2 > .bg-rose-500 {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--cp-red),
+    var(--cp-red) 6px,
+    rgb(var(--cp-red-rgb) / 0.6) 6px,
+    rgb(var(--cp-red-rgb) / 0.6) 10px
+  ) !important;
+  box-shadow: 0 0 var(--cp-glow-sm) rgb(var(--cp-red-rgb) / calc(0.55 * var(--cp-intensity)));
+}
+
+[data-theme='cyberpunk'] .border-slate-800,
+[data-theme='cyberpunk'] .border-slate-800\/80,
+[data-theme='cyberpunk'] .border-slate-800\/90 {
+  border-color: rgb(var(--cp-cyan-rgb) / calc(0.18 + 0.16 * var(--cp-intensity)));
+}
+
+[data-theme='cyberpunk'] .border-slate-700,
+[data-theme='cyberpunk'] .border-slate-700\/80,
+[data-theme='cyberpunk'] .border-slate-700\/90 {
+  border-color: rgb(var(--cp-yellow-rgb) / calc(0.2 + 0.18 * var(--cp-intensity)));
+}
+
+[data-theme='cyberpunk'] .accent-cyan-400 {
+  accent-color: var(--cp-yellow);
+}
+
+/* Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgb(var(--surface-900));
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgb(var(--surface-700));
+  border-radius: 9999px;
+}
+
+[data-theme='light'] ::-webkit-scrollbar-track {
+  background: #f1f5f9;
+}
+[data-theme='light'] ::-webkit-scrollbar-thumb {
+  background: #94a3b8;
+}
+
+[data-theme='cyberpunk'] ::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, var(--cp-yellow), var(--cp-cyan));
+  border-radius: 0;
+}

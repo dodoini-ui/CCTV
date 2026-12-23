@@ -1,0 +1,222 @@
+export type CameraSourceType = 'demo' | 'webcam' | 'rtsp' | 'upload';
+export type StabilizationLevel = 'off' | 'light' | 'balanced' | 'strong';
+export type DetectorModelBase = 'mobilenet_v2' | 'lite_mobilenet_v2';
+
+export interface PersonBox {
+  id: number;
+  bbox: [number, number, number, number]; // [x, y, width, height] in source pixel coordinates
+  score: number;
+  /** True when the person track is temporarily held during brief occlusion/drop */
+  held?: boolean;
+}
+
+export type RestrictedScheduleMode = 'always' | 'scheduled';
+export type ReportChannelMode = 'inherit' | 'none' | 'telegram' | 'whatsapp' | 'both';
+export type WhatsAppProvider = 'fonnte' | 'cloud_api' | 'webhook';
+
+export interface AlertReportSettings {
+  autoSendEnabled: boolean;
+  defaultTelegramEnabled: boolean;
+  defaultWhatsAppEnabled: boolean;
+  // Telegram Bot API
+  telegramBotToken: string;
+  telegramChatId: string;
+  // WhatsApp Gateway
+  waProvider: WhatsAppProvider;
+  waToken: string;
+  waTarget: string;
+  waPhoneNumberId: string;
+  waWebhookUrl: string;
+}
+
+export interface MotionBox {
+  id: number;
+  bbox: [number, number, number, number]; // [x, y, width, height] in source pixel coordinates
+  intensity: number; // 0..1 relative motion intensity in this region
+}
+
+export interface ZonePoint {
+  x: number; // normalized 0..1 relative to source frame width
+  y: number; // normalized 0..1 relative to source frame height
+}
+
+export interface DetectionZone {
+  enabled: boolean;
+  points: ZonePoint[]; // >= 3 polygon vertices
+}
+
+export interface RoomConfig {
+  id: string;
+  name: string;
+  floor: string;
+  capacity: number;
+  sourceType: CameraSourceType;
+  rtspUrl: string;
+  rtspFps: number;
+  webcamDeviceId: string;
+  enabled: boolean;
+  demoSeed: number;
+  /** Optional per-room human similarity threshold (0.15 - 0.95). Null/undefined uses global setting. */
+  customSimilarityThreshold?: number | null;
+  /** Optional Region of Interest (ROI) polygon to restrict detection area */
+  detectionZone?: DetectionZone;
+  /** Restricted Area intrusion monitoring settings */
+  isRestrictedArea?: boolean;
+  alertSoundEnabled?: boolean;
+  restrictedSchedule?: RestrictedScheduleMode;
+  restrictedStartTime?: string; // HH:mm e.g. "18:00"
+  restrictedEndTime?: string; // HH:mm e.g. "07:00"
+  alertCooldownSec?: number; // seconds between repeated alerts
+  /** Optional per-room AI model accuracy override for Restricted Area */
+  restrictedModelBase?: DetectorModelBase | 'inherit';
+  /** Per-room Motion Detection (detects ANY movement inside ROI, not just human-like objects) */
+  motionDetectionEnabled?: boolean;
+  motionSensitivity?: number; // 0.1 (Rendah) - 0.9 (Sangat Sensitif), default 0.5
+  motionAlertEnabled?: boolean; // Trigger persistent alert popup & snapshot on motion
+  /** Screenshot report channel override for this Restricted Area camera */
+  reportChannelMode?: ReportChannelMode;
+}
+
+export interface AlertDeliveryStatus {
+  telegram?: { ok: boolean; message: string };
+  whatsapp?: { ok: boolean; message: string };
+}
+
+export interface IntrusionAlertRecord {
+  id: string;
+  timestamp: number;
+  roomId: string;
+  roomName: string;
+  floor: string;
+  personCount: number;
+  maxConfidence: number;
+  motionPercent?: number;
+  snapshotDataUrl?: string;
+  acknowledged: boolean;
+  kind: 'restricted' | 'motion' | 'capacity';
+  message: string;
+  deliveryStatus?: AlertDeliveryStatus;
+}
+
+export interface RoomTelemetry {
+  roomId: string;
+  personCount: number;
+  rawPersonCount?: number;
+  outsideZoneCount?: number;
+  ignoredNonPersonCount: number;
+  detections: PersonBox[];
+  outsideZoneDetections?: PersonBox[];
+  belowThresholdDetections: PersonBox[];
+  motionDetected?: boolean;
+  motionPercent?: number;
+  motionBoxes?: MotionBox[];
+  /** Number of humans in a Restricted Area that satisfied BOTH similarity AND motion */
+  restrictedMovingCount?: number;
+  effectiveThreshold: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  status: 'idle' | 'connecting' | 'live' | 'error' | 'paused';
+  statusMessage?: string;
+  lastUpdated: number;
+  avgConfidence: number;
+  peakToday: number;
+}
+
+export interface OccupancyHistoryPoint {
+  timestamp: number;
+  label: string;
+  total: number;
+  byRoom: Record<string, number>;
+}
+
+export interface ActivityEvent {
+  id: string;
+  timestamp: number;
+  roomId: string;
+  roomName: string;
+  type: 'alert' | 'update' | 'camera' | 'system';
+  message: string;
+  personCount?: number;
+  capacity?: number;
+}
+
+export interface RtspHealth {
+  checked: boolean;
+  ok: boolean;
+  ffmpegAvailable: boolean;
+  ffmpegSource: string | null;
+  activeStreams: number;
+}
+
+export type AppTheme = 'dark' | 'light' | 'cyberpunk';
+export type UserRole = 'admin' | 'operator' | 'viewer';
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  name: string;
+  role: UserRole;
+  active: boolean;
+  createdAt: number;
+  lastLoginAt: number | null;
+}
+
+export type BrandIconId =
+  | 'video'
+  | 'building'
+  | 'shield'
+  | 'camera'
+  | 'eye'
+  | 'activity'
+  | 'users'
+  | 'radar';
+
+export type BrandColorId = 'cyan' | 'emerald' | 'violet' | 'amber' | 'rose' | 'slate';
+
+export interface GeneralSettings {
+  // Branding & Header
+  appTitle: string;
+  appSubtitle: string;
+  headerBadgeText: string;
+  logoType: 'icon' | 'custom';
+  logoIcon: BrandIconId;
+  logoColor: BrandColorId;
+  customLogoDataUrl: string | null;
+
+  // Navigation menu labels
+  navDashboardLabel: string;
+  navAlertsLabel: string;
+  navSettingsLabel: string;
+
+  // KPI & Section titles
+  kpiTotalPersonsLabel: string;
+  kpiBuildingOccupancyLabel: string;
+  kpiActiveCamerasLabel: string;
+  kpiCapacityAlertsLabel: string;
+  roomSummaryTitle: string;
+  cameraGridTitle: string;
+  trendChartTitle: string;
+  activityLogTitle: string;
+  restrictedAlertTitle: string;
+
+  // Domain terminology & status labels
+  unitPersonLabel: string;
+  roomItemLabel: string;
+  floorItemLabel: string;
+  addRoomButtonLabel: string;
+  statusEmptyLabel: string;
+  statusNormalLabel: string;
+  statusBusyLabel: string;
+  statusFullLabel: string;
+  statusOverLabel: string;
+
+  // Cyberpunk theme customization (custom background + neon colors & intensity)
+  cyberPrimaryNeon: string;
+  cyberSecondaryNeon: string;
+  cyberAlertNeon: string;
+  cyberNeonIntensity: number; // 0.0 to 2.0 (0% - 200%)
+  cyberBgImageDataUrl: string | null;
+  cyberBgOpacity: number; // 0.1 to 1.0
+  cyberBgBlur: number; // 0 to 12 px
+  cyberScanlines: boolean;
+}

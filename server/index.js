@@ -1,0 +1,1126 @@
+import express from 'express';
+import cors from 'cors';
+import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir, networkInterfaces } from 'node:os';
+import path from 'node:path';
+
+// Works cleanly in both native ESM (`node server/index.js`) and esbuild CJS (`server.cjs`)
+const ENTRY_DIR = process.env.ROOMSIGHT_APP_DIR
+  ? path.resolve(process.env.ROOMSIGHT_APP_DIR)
+  : process.argv[1]
+  ? path.dirname(path.resolve(process.argv[1]))
+  : process.cwd();
+
+function resolveDistDir() {
+  const candidates = [
+    path.join(ENTRY_DIR, 'dist'),
+    path.resolve(ENTRY_DIR, '..', 'dist'),
+    path.join(process.cwd(), 'dist'),
+  ];
+  for (const dir of candidates) {
+    if (existsSync(path.join(dir, 'index.html'))) return dir;
+  }
+  return path.resolve(ENTRY_DIR, '..', 'dist');
+}
+
+const DIST_DIR = resolveDistDir();
+const DIST_INDEX = path.join(DIST_DIR, 'index.html');
+
+function resolveFfmpegPath() {
+  const binName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  const candidates = [
+    process.env.FFMPEG_PATH,
+    path.join(ENTRY_DIR, binName),
+    path.resolve(ENTRY_DIR, '..', binName),
+    path.join(ENTRY_DIR, 'node_modules', 'ffmpeg-static', binName),
+    path.resolve(ENTRY_DIR, '..', 'node_modules', 'ffmpeg-static', binName),
+    path.join(process.cwd(), 'node_modules', 'ffmpeg-static', binName),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return { bin: candidate, source: 'bundled-ffmpeg' };
+    }
+  }
+
+  const check = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' });
+  if (check.status === 0) return { bin: 'ffmpeg', source: 'system-path' };
+  return { bin: null, source: null };
+}
+
+const FFMPEG_INFO = resolveFfmpegPath();
+const FFMPEG_BIN = FFMPEG_INFO.bin;
+const PORT = Number(process.env.PORT || 3888);
+
+// ============================================================================
+// Persistent User & Session Auth Store (works in Dev, Server, and Standalone EXE)
+// ============================================================================
+const DATA_DIR = process.env.ROOMSIGHT_DATA_DIR
+  ? path.resolve(process.env.ROOMSIGHT_DATA_DIR)
+  : path.join(process.env.LOCALAPPDATA || homedir(), 'RoomSight-Occupancy');
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+mkdirSync(DATA_DIR, { recursive: true });
+
+function hashPassword(password, salt = randomBytes(16).toString('hex')) {
+  const hash = scryptSync(String(password), salt, 64).toString('hex');
+  return { salt, hash };
+}
+
+function verifyPassword(password, salt, expectedHash) {
+  try {
+    const derived = scryptSync(String(password), salt, 64);
+    const expected = Buffer.from(expectedHash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeUser(u) {
+  return {
+    id: u.id,
+    username: u.username,
+    name: u.name,
+    role: u.role,
+    active: u.active !== false,
+    createdAt: u.createdAt,
+    lastLoginAt: u.lastLoginAt || null,
+  };
+}
+
+function loadUsers() {
+  try {
+    if (existsSync(USERS_FILE)) {
+      const parsed = JSON.parse(readFileSync(USERS_FILE, 'utf8'));
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch {
+    // recreate default admin below
+  }
+  const { salt, hash } = hashPassword('admin123');
+  const seeded = [
+    {
+      id: 'usr-admin-default',
+      username: 'admin',
+      name: 'Administrator',
+      role: 'admin',
+      active: true,
+      salt,
+      passwordHash: hash,
+      createdAt: Date.now(),
+      lastLoginAt: null,
+    },
+  ];
+  saveUsers(seeded);
+  return seeded;
+}
+
+function saveUsers(users) {
+  mkdirSync(DATA_DIR, { recursive: true });
+  writeFileSync(USERS_FILE, JSON.stringify(users, null, 2), 'utf8');
+}
+
+function loadSessions() {
+  try {
+    if (existsSync(SESSIONS_FILE)) {
+      const parsed = JSON.parse(readFileSync(SESSIONS_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        const now = Date.now();
+        const cleaned = {};
+        for (const [tok, sess] of Object.entries(parsed)) {
+          if (sess && sess.expiresAt > now) cleaned[tok] = sess;
+        }
+        return cleaned;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+function saveSessions(sessions) {
+  try {
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(SESSIONS_FILE, JSON.stringify(sessions, null, 2), 'utf8');
+  } catch {
+    // ignore
+  }
+}
+
+let usersStore = loadUsers();
+let sessionsStore = loadSessions();
+
+function extractToken(req) {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return '';
+}
+
+function getAuthenticatedUser(req) {
+  const token = extractToken(req);
+  if (!token) return null;
+  const sess = sessionsStore[token];
+  if (!sess) return null;
+  if (sess.expiresAt <= Date.now()) {
+    delete sessionsStore[token];
+    saveSessions(sessionsStore);
+    return null;
+  }
+  const user = usersStore.find((u) => u.id === sess.userId);
+  if (!user || user.active === false) return null;
+  return { user, token };
+}
+
+function requireAuth(req, res, next) {
+  const auth = getAuthenticatedUser(req);
+  if (!auth) {
+    return res.status(401).json({ ok: false, error: 'Sesi tidak valid atau sudah berakhir. Silakan login kembali.' });
+  }
+  req.authUser = auth.user;
+  req.authToken = auth.token;
+  return next();
+}
+
+function requireAdmin(req, res, next) {
+  return requireAuth(req, res, () => {
+    if (req.authUser.role !== 'admin') {
+      return res.status(403).json({ ok: false, error: 'Akses ditolak. Hanya Administrator yang dapat mengelola user.' });
+    }
+    return next();
+  });
+}
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '10mb' }));
+
+const SOI = Buffer.from([0xff, 0xd8]);
+const EOI = Buffer.from([0xff, 0xd9]);
+
+/**
+ * Shared RTSP Worker Pool:
+ * Maintains at most ONE lightweight FFmpeg process per unique camera URL.
+ * Decoded JPEG frames are cached in memory so:
+ * - Background detection polls `/api/rtsp/frame` without holding persistent HTTP connections
+ *   (completely avoids browser 6-connection HTTP/1.1 limit for 5–20+ cameras).
+ * - Opening Live View reuses the exact same FFmpeg worker with zero extra CPU cost.
+ * - Idle workers are automatically stopped after 25 seconds of inactivity.
+ */
+const workerPool = new Map();
+
+function isValidStreamUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return ['rtsp:', 'rtsps:', 'http:', 'https:'].includes(parsed.protocol);
+  } catch {
+    return false;
+  }
+}
+
+function stopWorker(url) {
+  const worker = workerPool.get(url);
+  if (!worker) return;
+  workerPool.delete(url);
+  for (const w of worker.waiters) {
+    clearTimeout(w.timer);
+    w.reject(new Error(worker.lastError || 'Stream kamera dihentikan.'));
+  }
+  worker.waiters = [];
+  for (const res of worker.subscribers) {
+    if (!res.writableEnded) res.end();
+  }
+  worker.subscribers.clear();
+  if (worker.proc && !worker.proc.killed) {
+    worker.proc.kill('SIGTERM');
+    setTimeout(() => {
+      if (worker.proc && !worker.proc.killed) worker.proc.kill('SIGKILL');
+    }, 1200);
+  }
+}
+
+function getOrCreateWorker(url, fps = 3, width = 768) {
+  const existing = workerPool.get(url);
+  if (existing && !existing.exited) {
+    existing.lastAccessedAt = Date.now();
+    return existing;
+  }
+  if (existing) {
+    stopWorker(url);
+  }
+
+  const safeFps = Math.min(10, Math.max(1, Number(fps) || 3));
+  const safeWidth = Math.min(1280, Math.max(320, Number(width) || 768));
+
+  const args = [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    ...(url.startsWith('rtsp') ? ['-rtsp_transport', 'tcp'] : []),
+    '-fflags',
+    'nobuffer+discardcorrupt',
+    '-flags',
+    'low_delay',
+    '-i',
+    url,
+    '-vf',
+    `fps=${safeFps},scale=${safeWidth}:-2`,
+    '-f',
+    'image2pipe',
+    '-vcodec',
+    'mjpeg',
+    '-q:v',
+    '4',
+    'pipe:1',
+  ];
+
+  const proc = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const worker = {
+    url,
+    fps: safeFps,
+    width: safeWidth,
+    proc,
+    latestFrame: null,
+    frameSeq: 0,
+    updatedAt: 0,
+    lastAccessedAt: Date.now(),
+    startedAt: Date.now(),
+    lastError: null,
+    exited: false,
+    waiters: [],
+    subscribers: new Set(),
+  };
+
+  workerPool.set(url, worker);
+
+  let buffer = Buffer.alloc(0);
+
+  proc.stdout.on('data', (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (true) {
+      const start = buffer.indexOf(SOI);
+      if (start === -1) {
+        buffer = Buffer.alloc(0);
+        break;
+      }
+      const end = buffer.indexOf(EOI, start + 2);
+      if (end === -1) {
+        if (start > 0) buffer = buffer.subarray(start);
+        break;
+      }
+      const frame = Buffer.from(buffer.subarray(start, end + 2));
+      buffer = buffer.subarray(end + 2);
+
+      worker.latestFrame = frame;
+      worker.frameSeq += 1;
+      worker.updatedAt = Date.now();
+      worker.lastError = null;
+
+      // Resolve any pending first-frame waiters
+      if (worker.waiters.length > 0) {
+        const pending = worker.waiters;
+        worker.waiters = [];
+        for (const w of pending) {
+          clearTimeout(w.timer);
+          w.resolve(frame);
+        }
+      }
+
+      // Broadcast to optional MJPEG subscribers
+      if (worker.subscribers.size > 0) {
+        const header = `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`;
+        for (const res of worker.subscribers) {
+          if (res.writableEnded) {
+            worker.subscribers.delete(res);
+          } else {
+            res.write(header);
+            res.write(frame);
+            res.write('\r\n');
+          }
+        }
+      }
+    }
+  });
+
+  proc.stderr.on('data', (data) => {
+    const msg = data.toString().trim();
+    if (msg) {
+      worker.lastError = msg;
+      console.error(`[RTSP Worker] ${msg}`);
+    }
+  });
+
+  proc.on('close', (code) => {
+    worker.exited = true;
+    if (!worker.lastError && code !== 0 && code !== null) {
+      worker.lastError = `Stream terputus (FFmpeg exit code ${code}).`;
+    }
+    if (workerPool.get(url) === worker) {
+      stopWorker(url);
+    }
+  });
+
+  return worker;
+}
+
+// Reap idle FFmpeg workers automatically so unused cameras consume 0 CPU
+setInterval(() => {
+  const now = Date.now();
+  for (const [url, worker] of workerPool.entries()) {
+    if (worker.subscribers.size === 0 && now - worker.lastAccessedAt > 25000) {
+      console.log(`[RTSP Worker] Stopping idle camera worker: ${url.replace(/\/\/.*@/, '//***@')}`);
+      stopWorker(url);
+    }
+  }
+}, 8000);
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    port: PORT,
+    ffmpegAvailable: Boolean(FFMPEG_BIN),
+    ffmpegSource: FFMPEG_INFO.source,
+    activeStreams: workerPool.size,
+    standaloneReady: existsSync(DIST_INDEX),
+  });
+});
+
+// ============================================================================
+// Authentication & User Management Endpoints
+// ============================================================================
+app.post('/api/auth/login', (req, res) => {
+  const username = String(req.body?.username || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+
+  if (!username || !password) {
+    return res.status(400).json({ ok: false, error: 'Username dan password wajib diisi.' });
+  }
+
+  const user = usersStore.find((u) => u.username.toLowerCase() === username);
+  if (!user || !verifyPassword(password, user.salt, user.passwordHash)) {
+    return res.status(401).json({ ok: false, error: 'Username atau password salah.' });
+  }
+  if (user.active === false) {
+    return res.status(403).json({ ok: false, error: 'Akun ini sedang dinonaktifkan oleh Administrator.' });
+  }
+
+  user.lastLoginAt = Date.now();
+  saveUsers(usersStore);
+
+  const token = randomBytes(32).toString('hex');
+  sessionsStore[token] = {
+    userId: user.id,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + SESSION_TTL_MS,
+  };
+  saveSessions(sessionsStore);
+
+  return res.json({
+    ok: true,
+    token,
+    user: sanitizeUser(user),
+  });
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  return res.json({ ok: true, user: sanitizeUser(req.authUser) });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = extractToken(req);
+  if (token && sessionsStore[token]) {
+    delete sessionsStore[token];
+    saveSessions(sessionsStore);
+  }
+  return res.json({ ok: true });
+});
+
+app.post('/api/auth/change-password', requireAuth, (req, res) => {
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+  if (newPassword.length < 4) {
+    return res.status(400).json({ ok: false, error: 'Password baru minimal 4 karakter.' });
+  }
+  if (!verifyPassword(currentPassword, req.authUser.salt, req.authUser.passwordHash)) {
+    return res.status(400).json({ ok: false, error: 'Password saat ini tidak sesuai.' });
+  }
+  const { salt, hash } = hashPassword(newPassword);
+  req.authUser.salt = salt;
+  req.authUser.passwordHash = hash;
+  saveUsers(usersStore);
+  return res.json({ ok: true, message: 'Password berhasil diperbarui.' });
+});
+
+app.get('/api/users', requireAdmin, (_req, res) => {
+  return res.json({
+    ok: true,
+    users: usersStore.map(sanitizeUser),
+  });
+});
+
+app.post('/api/users', requireAdmin, (req, res) => {
+  const rawUsername = String(req.body?.username || '').trim().toLowerCase();
+  const name = String(req.body?.name || '').trim();
+  const password = String(req.body?.password || '');
+  const role = ['admin', 'operator', 'viewer'].includes(req.body?.role) ? req.body.role : 'operator';
+
+  if (!/^[a-z0-9._-]{3,32}$/.test(rawUsername)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Username harus 3–32 karakter (huruf kecil, angka, titik, garis bawah, atau strip).',
+    });
+  }
+  if (!name) {
+    return res.status(400).json({ ok: false, error: 'Nama lengkap wajib diisi.' });
+  }
+  if (password.length < 4) {
+    return res.status(400).json({ ok: false, error: 'Password minimal 4 karakter.' });
+  }
+  if (usersStore.some((u) => u.username.toLowerCase() === rawUsername)) {
+    return res.status(409).json({ ok: false, error: `Username "${rawUsername}" sudah digunakan.` });
+  }
+
+  const { salt, hash } = hashPassword(password);
+  const newUser = {
+    id: `usr-${Date.now()}-${randomBytes(3).toString('hex')}`,
+    username: rawUsername,
+    name,
+    role,
+    active: true,
+    salt,
+    passwordHash: hash,
+    createdAt: Date.now(),
+    lastLoginAt: null,
+  };
+
+  usersStore.push(newUser);
+  saveUsers(usersStore);
+  return res.status(201).json({ ok: true, user: sanitizeUser(newUser) });
+});
+
+app.patch('/api/users/:id', requireAdmin, (req, res) => {
+  const target = usersStore.find((u) => u.id === req.params.id);
+  if (!target) {
+    return res.status(404).json({ ok: false, error: 'User tidak ditemukan.' });
+  }
+
+  const nextRole =
+    req.body?.role && ['admin', 'operator', 'viewer'].includes(req.body.role)
+      ? req.body.role
+      : target.role;
+  const nextActive = typeof req.body?.active === 'boolean' ? req.body.active : target.active;
+
+  // Guard against demoting or disabling the last active admin
+  if (target.role === 'admin' && (nextRole !== 'admin' || nextActive === false)) {
+    const otherActiveAdmins = usersStore.filter(
+      (u) => u.id !== target.id && u.role === 'admin' && u.active !== false
+    );
+    if (otherActiveAdmins.length === 0) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Minimal harus ada 1 Administrator yang aktif.',
+      });
+    }
+  }
+
+  if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+    target.name = req.body.name.trim();
+  }
+  target.role = nextRole;
+  target.active = nextActive;
+
+  if (typeof req.body?.password === 'string' && req.body.password.length > 0) {
+    if (req.body.password.length < 4) {
+      return res.status(400).json({ ok: false, error: 'Password baru minimal 4 karakter.' });
+    }
+    const { salt, hash } = hashPassword(req.body.password);
+    target.salt = salt;
+    target.passwordHash = hash;
+  }
+
+  // Revoke active sessions if user is deactivated
+  if (nextActive === false) {
+    for (const [tok, sess] of Object.entries(sessionsStore)) {
+      if (sess.userId === target.id) delete sessionsStore[tok];
+    }
+    saveSessions(sessionsStore);
+  }
+
+  saveUsers(usersStore);
+  return res.json({ ok: true, user: sanitizeUser(target) });
+});
+
+app.delete('/api/users/:id', requireAdmin, (req, res) => {
+  const idx = usersStore.findIndex((u) => u.id === req.params.id);
+  if (idx === -1) {
+    return res.status(404).json({ ok: false, error: 'User tidak ditemukan.' });
+  }
+  const target = usersStore[idx];
+  if (target.id === req.authUser.id) {
+    return res.status(400).json({ ok: false, error: 'Anda tidak dapat menghapus akun yang sedang dipakai login.' });
+  }
+  if (target.role === 'admin') {
+    const otherActiveAdmins = usersStore.filter(
+      (u) => u.id !== target.id && u.role === 'admin' && u.active !== false
+    );
+    if (otherActiveAdmins.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Minimal harus tersisa 1 Administrator aktif.' });
+    }
+  }
+
+  usersStore.splice(idx, 1);
+  for (const [tok, sess] of Object.entries(sessionsStore)) {
+    if (sess.userId === target.id) delete sessionsStore[tok];
+  }
+  saveUsers(usersStore);
+  saveSessions(sessionsStore);
+  return res.json({ ok: true });
+});
+
+/**
+ * Stop an active RTSP worker immediately when a room camera is paused/deleted.
+ */
+app.post('/api/rtsp/stop', (req, res) => {
+  const streamUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  if (streamUrl && workerPool.has(streamUrl)) {
+    stopWorker(streamUrl);
+  }
+  res.json({ ok: true, activeStreams: workerPool.size });
+});
+
+/**
+ * Test RTSP / camera stream connectivity by grabbing a single frame.
+ */
+app.get('/api/rtsp/test', (req, res) => {
+  const streamUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  if (!isValidStreamUrl(streamUrl)) {
+    return res
+      .status(400)
+      .json({ ok: false, error: 'URL stream tidak valid. Gunakan protokol rtsp://, http://, atau https://' });
+  }
+  if (!FFMPEG_BIN) {
+    return res.status(503).json({
+      ok: false,
+      error: 'FFmpeg tidak tersedia di server. Jalankan npm install atau install FFmpeg di PATH.',
+    });
+  }
+
+  // Fast path: if worker already has a fresh frame, return it immediately!
+  const existing = workerPool.get(streamUrl);
+  if (existing && existing.latestFrame && Date.now() - existing.updatedAt < 5000) {
+    existing.lastAccessedAt = Date.now();
+    return res.json({
+      ok: true,
+      bytes: existing.latestFrame.length,
+      previewDataUrl: `data:image/jpeg;base64,${existing.latestFrame.toString('base64')}`,
+    });
+  }
+
+  const args = [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    ...(streamUrl.startsWith('rtsp') ? ['-rtsp_transport', 'tcp'] : []),
+    '-i',
+    streamUrl,
+    '-frames:v',
+    '1',
+    '-f',
+    'image2pipe',
+    '-vcodec',
+    'mjpeg',
+    '-q:v',
+    '5',
+    'pipe:1',
+  ];
+
+  const proc = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const chunks = [];
+  let stderrText = '';
+  let settled = false;
+
+  const timer = setTimeout(() => {
+    if (!settled) {
+      settled = true;
+      proc.kill('SIGKILL');
+      res.status(504).json({
+        ok: false,
+        error: 'Timeout saat menghubungi kamera (10 detik). Periksa IP/port/kredensial RTSP.',
+      });
+    }
+  }, 10000);
+
+  proc.stdout.on('data', (chunk) => chunks.push(chunk));
+  proc.stderr.on('data', (chunk) => {
+    stderrText += chunk.toString();
+  });
+
+  proc.on('close', (code) => {
+    clearTimeout(timer);
+    if (settled) return;
+    settled = true;
+    const frame = Buffer.concat(chunks);
+    if (code === 0 && frame.length > 0) {
+      res.json({
+        ok: true,
+        bytes: frame.length,
+        previewDataUrl: `data:image/jpeg;base64,${frame.toString('base64')}`,
+      });
+    } else {
+      res.status(502).json({
+        ok: false,
+        error: stderrText.trim() || `Gagal membaca stream (exit code ${code}).`,
+      });
+    }
+  });
+});
+
+/**
+ * High-scalability snapshot endpoint backed by the shared RTSP worker pool.
+ * Returns the latest decoded JPEG frame immediately and closes the HTTP request,
+ * so 5–20+ RTSP cameras can run background AI detection & on-demand Live View
+ * without ever hitting Chrome/Edge's 6-connection HTTP/1.1 limit.
+ */
+app.get('/api/rtsp/frame', async (req, res) => {
+  const streamUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  const fps = Math.min(10, Math.max(1, Number(req.query.fps) || 3));
+  const width = Math.min(1280, Math.max(320, Number(req.query.width) || 768));
+
+  if (!isValidStreamUrl(streamUrl)) {
+    return res.status(400).json({ error: 'URL RTSP/stream tidak valid.' });
+  }
+  if (!FFMPEG_BIN) {
+    return res.status(503).json({ error: 'FFmpeg tidak ditemukan untuk mendekode RTSP.' });
+  }
+
+  const worker = getOrCreateWorker(streamUrl, fps, width);
+  worker.lastAccessedAt = Date.now();
+
+  try {
+    let frame = worker.latestFrame;
+    // Wait for first frame if worker just started or went stale
+    if (!frame || Date.now() - worker.updatedAt > 15000) {
+      frame = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          worker.waiters = worker.waiters.filter((w) => w.resolve !== resolve);
+          reject(new Error(worker.lastError || 'Timeout menunggu frame pertama dari kamera RTSP.'));
+        }, 8500);
+        worker.waiters.push({ resolve, reject, timer });
+      });
+    }
+
+    res.set({
+      'Content-Type': 'image/jpeg',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      'X-Frame-Seq': String(worker.frameSeq),
+      'X-Frame-Age-Ms': String(Math.max(0, Date.now() - worker.updatedAt)),
+      'Access-Control-Allow-Origin': '*',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+    });
+    return res.send(frame);
+  } catch (err) {
+    return res.status(502).json({
+      error: err instanceof Error ? err.message : 'Gagal mengambil frame dari kamera RTSP.',
+    });
+  }
+});
+
+/**
+ * Optional MJPEG stream endpoint (also backed by the shared worker pool).
+ */
+app.get('/api/rtsp/stream', (req, res) => {
+  const streamUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  const fps = Math.min(10, Math.max(1, Number(req.query.fps) || 3));
+  const width = Math.min(1280, Math.max(320, Number(req.query.width) || 768));
+
+  if (!isValidStreamUrl(streamUrl)) {
+    return res.status(400).json({ error: 'URL RTSP/stream tidak valid.' });
+  }
+  if (!FFMPEG_BIN) {
+    return res.status(503).json({ error: 'FFmpeg tidak ditemukan untuk mendekode RTSP.' });
+  }
+
+  const worker = getOrCreateWorker(streamUrl, fps, width);
+  worker.lastAccessedAt = Date.now();
+
+  res.writeHead(200, {
+    'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
+    'Cache-Control': 'no-cache, no-store, must-revalidate',
+    Pragma: 'no-cache',
+    Connection: 'keep-alive',
+    'Access-Control-Allow-Origin': '*',
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+  });
+
+  worker.subscribers.add(res);
+  if (worker.latestFrame) {
+    res.write(
+      `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${worker.latestFrame.length}\r\n\r\n`
+    );
+    res.write(worker.latestFrame);
+    res.write('\r\n');
+  }
+
+  const cleanup = () => {
+    worker.subscribers.delete(res);
+    worker.lastAccessedAt = Date.now();
+  };
+
+  req.on('close', cleanup);
+  req.on('aborted', cleanup);
+});
+
+function decodeDataUrl(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+  if (!match) return null;
+  const mimeType = match[1];
+  const base64 = match[2];
+  const buffer = Buffer.from(base64, 'base64');
+  const ext = mimeType.includes('png') ? 'png' : 'jpg';
+  return { mimeType, base64, buffer, ext };
+}
+
+async function dispatchTelegram(cfg, caption, imageInfo) {
+  const token = String(cfg?.telegramBotToken || '').trim();
+  const rawChatIds = String(cfg?.telegramChatId || '').trim();
+  if (!token || !rawChatIds) {
+    return { ok: false, message: 'Bot Token atau Chat ID Telegram belum diisi.' };
+  }
+
+  const chatIds = rawChatIds
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const errors = [];
+  let sentCount = 0;
+
+  for (const chatId of chatIds) {
+    try {
+      let resp;
+      if (imageInfo) {
+        const form = new FormData();
+        form.append('chat_id', chatId);
+        form.append('caption', caption);
+        const blob = new Blob([imageInfo.buffer], { type: imageInfo.mimeType });
+        form.append('photo', blob, `restricted-alert.${imageInfo.ext}`);
+        resp = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+          method: 'POST',
+          body: form,
+        });
+      } else {
+        resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: chatId, text: caption }),
+        });
+      }
+
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.ok === false) {
+        errors.push(`Chat ${chatId}: ${data.description || `HTTP ${resp.status}`}`);
+      } else {
+        sentCount += 1;
+      }
+    } catch (err) {
+      errors.push(`Chat ${chatId}: ${err instanceof Error ? err.message : 'Network error'}`);
+    }
+  }
+
+  if (sentCount > 0 && errors.length === 0) {
+    return {
+      ok: true,
+      message: `Terkirim ke ${sentCount} tujuan Telegram${imageInfo ? ' (dengan screenshot)' : ''}.`,
+    };
+  }
+  if (sentCount > 0) {
+    return {
+      ok: true,
+      message: `Terkirim ke ${sentCount}/${chatIds.length} tujuan. Error: ${errors.join('; ')}`,
+    };
+  }
+  return { ok: false, message: errors.join('; ') || 'Gagal mengirim ke Telegram.' };
+}
+
+async function dispatchWhatsApp(cfg, caption, alert, imageInfo) {
+  const provider = String(cfg?.waProvider || 'fonnte');
+  const token = String(cfg?.waToken || '').trim();
+  const target = String(cfg?.waTarget || '').trim();
+  const webhookUrl = String(cfg?.waWebhookUrl || '').trim();
+  const phoneNumberId = String(cfg?.waPhoneNumberId || '').trim();
+
+  if (provider === 'fonnte') {
+    if (!token || !target) {
+      return { ok: false, message: 'Token Fonnte atau Nomor/Group WA tujuan belum diisi.' };
+    }
+    try {
+      const form = new FormData();
+      form.append('target', target);
+      form.append('message', caption);
+      if (imageInfo) {
+        const blob = new Blob([imageInfo.buffer], { type: imageInfo.mimeType });
+        form.append('file', blob, `restricted-alert.${imageInfo.ext}`);
+      }
+      const resp = await fetch('https://api.fonnte.com/send', {
+        method: 'POST',
+        headers: { Authorization: token },
+        body: form,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.status === false) {
+        return {
+          ok: false,
+          message: data.reason || data.detail || `Fonnte HTTP ${resp.status}`,
+        };
+      }
+      return {
+        ok: true,
+        message: `Terkirim ke WhatsApp via Fonnte (${target})${imageInfo ? ' + screenshot' : ''}.`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Gagal menghubungi API Fonnte.',
+      };
+    }
+  }
+
+  if (provider === 'cloud_api') {
+    if (!token || !phoneNumberId || !target) {
+      return {
+        ok: false,
+        message: 'Access Token, Phone Number ID, atau Nomor Tujuan WA Cloud API belum diisi.',
+      };
+    }
+    try {
+      let mediaId = null;
+      if (imageInfo) {
+        const mediaForm = new FormData();
+        mediaForm.append('messaging_product', 'whatsapp');
+        mediaForm.append('type', imageInfo.mimeType);
+        const blob = new Blob([imageInfo.buffer], { type: imageInfo.mimeType });
+        mediaForm.append('file', blob, `restricted-alert.${imageInfo.ext}`);
+
+        const upResp = await fetch(
+          `https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/media`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+            body: mediaForm,
+          }
+        );
+        const upData = await upResp.json().catch(() => ({}));
+        if (!upResp.ok || !upData.id) {
+          return {
+            ok: false,
+            message: upData?.error?.message || `Gagal upload media WA Cloud (HTTP ${upResp.status})`,
+          };
+        }
+        mediaId = upData.id;
+      }
+
+      const payload = mediaId
+        ? {
+            messaging_product: 'whatsapp',
+            to: target.replace(/[^\d]/g, ''),
+            type: 'image',
+            image: { id: mediaId, caption },
+          }
+        : {
+            messaging_product: 'whatsapp',
+            to: target.replace(/[^\d]/g, ''),
+            type: 'text',
+            text: { body: caption },
+          };
+
+      const msgResp = await fetch(
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+      const msgData = await msgResp.json().catch(() => ({}));
+      if (!msgResp.ok) {
+        return {
+          ok: false,
+          message: msgData?.error?.message || `WA Cloud API HTTP ${msgResp.status}`,
+        };
+      }
+      return {
+        ok: true,
+        message: `Terkirim via WhatsApp Cloud API ke ${target}${mediaId ? ' + screenshot' : ''}.`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Gagal menghubungi WhatsApp Cloud API.',
+      };
+    }
+  }
+
+  // Generic Webhook / WAHA / Go-WhatsApp / n8n endpoint
+  if (!webhookUrl) {
+    return { ok: false, message: 'URL Webhook / WAHA WhatsApp belum diisi.' };
+  }
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+      headers['X-Api-Key'] = token;
+    }
+    const resp = await fetch(webhookUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        target,
+        chatId: target,
+        phone: target,
+        caption,
+        message: caption,
+        roomName: alert?.roomName || 'Restricted Area',
+        floor: alert?.floor || '',
+        personCount: alert?.personCount ?? 0,
+        maxConfidence: alert?.maxConfidence ?? 0,
+        timestamp: alert?.timestamp || Date.now(),
+        mimeType: imageInfo?.mimeType || null,
+        imageBase64: imageInfo?.base64 || null,
+        imageDataUrl: alert?.snapshotDataUrl || null,
+      }),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => '');
+      return { ok: false, message: `Webhook HTTP ${resp.status}: ${txt.slice(0, 140)}` };
+    }
+    return {
+      ok: true,
+      message: `Terkirim ke Webhook WhatsApp${imageInfo ? ' (dengan screenshot)' : ''}.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Gagal menghubungi URL Webhook WhatsApp.',
+    };
+  }
+}
+
+/**
+ * Dispatch Restricted Area screenshot report to Telegram and/or WhatsApp.
+ */
+app.post('/api/alerts/send-report', async (req, res) => {
+  try {
+    const { channels = [], config = {}, alert = {} } = req.body || {};
+    if (!Array.isArray(channels) || channels.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Pilih minimal 1 channel (telegram atau whatsapp).' });
+    }
+
+    const timeStr = new Date(alert.timestamp || Date.now()).toLocaleString('id-ID');
+    const confStr =
+      typeof alert.maxConfidence === 'number' && alert.maxConfidence > 0
+        ? `${Math.round(alert.maxConfidence * 100)}%`
+        : '-';
+    const caption =
+      alert.caption ||
+      [
+        '⚠️ PERINGATAN RESTRICTED AREA',
+        `Lokasi: ${alert.roomName || 'Area Terlarang'}${alert.floor ? ` (${alert.floor})` : ''}`,
+        `Terdeteksi: ${alert.personCount ?? 1} orang bergerak (kemiripan ${confStr})`,
+        `Waktu: ${timeStr}`,
+      ].join('\n');
+
+    const imageInfo = decodeDataUrl(alert.snapshotDataUrl);
+    const results = {};
+
+    const tasks = [];
+    if (channels.includes('telegram')) {
+      tasks.push(
+        dispatchTelegram(config, caption, imageInfo).then((r) => {
+          results.telegram = r;
+        })
+      );
+    }
+    if (channels.includes('whatsapp')) {
+      tasks.push(
+        dispatchWhatsApp(config, caption, alert, imageInfo).then((r) => {
+          results.whatsapp = r;
+        })
+      );
+    }
+
+    await Promise.all(tasks);
+    const anyOk = Object.values(results).some((r) => r.ok);
+    const allOk = Object.values(results).every((r) => r.ok);
+
+    return res.status(anyOk ? 200 : 502).json({
+      ok: allOk,
+      partial: anyOk && !allOk,
+      results,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Terjadi kesalahan saat mengirim laporan.',
+    });
+  }
+});
+
+// Serve built React + PWA frontend directly in Standalone / Production 1-port mode
+if (existsSync(DIST_INDEX)) {
+  app.use(
+    express.static(DIST_DIR, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('sw.js')) {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        } else if (filePath.endsWith('.webmanifest')) {
+          res.setHeader('Content-Type', 'application/manifest+json');
+        }
+      },
+    })
+  );
+
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/')) return next();
+    return res.sendFile(DIST_INDEX);
+  });
+}
+
+function getLanUrls(port) {
+  const urls = [];
+  const nets = networkInterfaces();
+  for (const list of Object.values(nets)) {
+    if (!list) continue;
+    for (const iface of list) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        urls.push(`http://${iface.address}:${port}`);
+      }
+    }
+  }
+  return urls;
+}
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log('============================================================');
+  console.log(`  RoomSight Occupancy (${existsSync(DIST_INDEX) ? 'Standalone 1-Port Ready' : 'API Bridge Only'})`);
+  console.log(`  Local   : http://localhost:${PORT}`);
+  const lanUrls = getLanUrls(PORT);
+  for (const u of lanUrls) {
+    console.log(`  Network : ${u}`);
+  }
+  console.log(`  FFmpeg  : ${FFMPEG_BIN ? FFMPEG_BIN : 'NOT FOUND'}`);
+  console.log('  Engine  : Pooled RTSP Frame Engine + WA/Telegram Reporter');
+  console.log('============================================================');
+});

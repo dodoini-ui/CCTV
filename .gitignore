@@ -1,0 +1,23 @@
+# Dependencies (jangan pernah di-push ke GitHub, install ulang via npm install)
+node_modules/
+
+# Build output & compiled releases
+dist/
+release/
+/test/
+*.tsbuildinfo
+*.zip
+
+# Local runtime config, backup & secrets (misal URL/password RTSP atau user)
+.env
+.env.local
+server/config.json
+*backup*.json
+users.json
+sessions.json
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

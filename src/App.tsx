@@ -1,0 +1,2286 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  Users,
+  Video,
+  Plus,
+  Download,
+  ShieldCheck,
+  AlertTriangle,
+  SlidersHorizontal,
+  Search,
+  Radio,
+  Cpu,
+  Eye,
+  EyeOff,
+  Clock,
+  Activity,
+  RotateCcw,
+  ShieldAlert,
+  Volume2,
+  VolumeX,
+  LayoutDashboard,
+  LayoutGrid,
+  ChevronLeft,
+  ChevronRight,
+  GripVertical,
+  Settings,
+  Sun,
+  Moon,
+  Zap,
+  MonitorDown,
+  LogOut,
+  Loader2,
+} from 'lucide-react';
+import type {
+  ActivityEvent,
+  AlertReportSettings,
+  AppTheme,
+  AuthUser,
+  CameraSourceType,
+  DetectionZone,
+  DetectorModelBase,
+  GeneralSettings,
+  IntrusionAlertRecord,
+  OccupancyHistoryPoint,
+  RoomConfig,
+  RoomTelemetry,
+  RtspHealth,
+  StabilizationLevel,
+} from './types';
+import { DEFAULT_ROOMS, getOccupancyLevel, isRestrictedScheduleActive } from './data/defaultRooms';
+import {
+  ALERT_REPORT_STORAGE_KEY,
+  DEFAULT_GENERAL_SETTINGS,
+  GENERAL_SETTINGS_STORAGE_KEY,
+  hexToRgbTriplet,
+  loadSavedAlertReportSettings,
+  loadSavedGeneralSettings,
+} from './data/defaultSettings';
+import { getSensitivityMeta, loadPersonDetector, type DetectorStatus } from './services/personDetector';
+import { STABILIZATION_PROFILES } from './services/occupancyStabilizer';
+import { playRestrictedAreaAlarm, sendBrowserIntrusionNotification } from './services/alertAudio';
+import {
+  resolveReportChannels,
+  sendAlertScreenshotReport,
+  type DispatchChannel,
+} from './services/reportDispatcher';
+import { fetchCurrentUser, logoutApi } from './services/authApi';
+import { CameraFeedCard } from './components/CameraFeedCard';
+import { OccupancyChart } from './components/OccupancyChart';
+import { RoomOccupancySummary } from './components/RoomOccupancySummary';
+import { AlertsCenter } from './components/AlertsCenter';
+import { GeneralSettingsView } from './components/GeneralSettingsView';
+import { LoginView } from './components/LoginView';
+import { UsersView } from './components/UsersView';
+import { BrandLogo } from './components/BrandLogo';
+import { RoomModal } from './components/RoomModal';
+import { SpotlightModal } from './components/SpotlightModal';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+const STORAGE_KEY = 'roomsight_rooms_v1';
+const SETTINGS_STORAGE_KEY = 'roomsight_sensitivity_v1';
+const GRID_STORAGE_KEY = 'roomsight_grid_layout_v1';
+const THEME_STORAGE_KEY = 'roomsight_theme_v1';
+
+function loadSavedTheme(): AppTheme {
+  try {
+    const raw = localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === 'light' || raw === 'dark' || raw === 'cyberpunk') return raw;
+  } catch {
+    // ignore
+  }
+  return 'dark';
+}
+
+function HeaderIconTip({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <span className="relative inline-flex group/htip">
+      {children}
+      <span
+        role="tooltip"
+        className="theme-keep-dark pointer-events-none opacity-0 group-hover/htip:opacity-100 transition-opacity duration-150 absolute top-full right-0 mt-1.5 z-50 px-2.5 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap shadow-xl"
+      >
+        {label}
+      </span>
+    </span>
+  );
+}
+
+interface GridLayoutPref {
+  windowCount: number; // 0 = Semua, or 1, 2, 4, 6, 9, 12
+  gridCols: 1 | 2 | 3 | 4;
+}
+
+function loadSavedGridLayout(): GridLayoutPref {
+  try {
+    const raw = localStorage.getItem(GRID_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const wc = Number(parsed.windowCount);
+      const cols = Number(parsed.gridCols);
+      return {
+        windowCount: [0, 1, 2, 4, 6, 9, 12].includes(wc) ? wc : 4,
+        gridCols: cols === 1 || cols === 2 || cols === 3 || cols === 4 ? cols : 2,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { windowCount: 4, gridCols: 2 };
+}
+
+function loadSavedSensitivity(): {
+  minConfidence: number;
+  showBelowThreshold: boolean;
+  stabilizationLevel: StabilizationLevel;
+  modelBase: DetectorModelBase;
+  restrictedModelBase: DetectorModelBase;
+} {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const val = Number(parsed.minConfidence);
+      const stab = parsed.stabilizationLevel;
+      const validStab: StabilizationLevel =
+        stab === 'off' || stab === 'light' || stab === 'balanced' || stab === 'strong'
+          ? stab
+          : 'balanced';
+      const validModel: DetectorModelBase =
+        parsed.modelBase === 'lite_mobilenet_v2' ? 'lite_mobilenet_v2' : 'mobilenet_v2';
+      const validRestrictedModel: DetectorModelBase =
+        parsed.restrictedModelBase === 'lite_mobilenet_v2' ? 'lite_mobilenet_v2' : 'mobilenet_v2';
+      return {
+        minConfidence: Number.isFinite(val) ? Math.min(0.95, Math.max(0.15, val)) : 0.45,
+        showBelowThreshold:
+          typeof parsed.showBelowThreshold === 'boolean' ? parsed.showBelowThreshold : true,
+        stabilizationLevel: validStab,
+        modelBase: validModel,
+        restrictedModelBase: validRestrictedModel,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return {
+    minConfidence: 0.45,
+    showBelowThreshold: true,
+    stabilizationLevel: 'balanced',
+    modelBase: 'mobilenet_v2',
+    restrictedModelBase: 'mobilenet_v2',
+  };
+}
+
+function loadSavedRooms(): RoomConfig[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_ROOMS;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_ROOMS;
+}
+
+export default function App() {
+  const [rooms, setRooms] = useState<RoomConfig[]>(loadSavedRooms);
+  const [telemetryMap, setTelemetryMap] = useState<Record<string, RoomTelemetry>>({});
+  const [history, setHistory] = useState<OccupancyHistoryPoint[]>([]);
+  const [events, setEvents] = useState<ActivityEvent[]>([]);
+  const [alerts, setAlerts] = useState<IntrusionAlertRecord[]>([]);
+  /** Persistent dashboard popups per roomId — NEVER auto-dismiss; only dismissed when Open View is clicked */
+  const [pendingPopups, setPendingPopups] = useState<Record<string, IntrusionAlertRecord>>({});
+
+  // Authentication state
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+
+  // Navigation, Theme, General Settings, On-Demand Live View, Grid Layout & Drag-and-Drop state
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'users' | 'settings'>('dashboard');
+  const [theme, setTheme] = useState<AppTheme>(loadSavedTheme);
+  const [generalSettings, setGeneralSettings] = useState<GeneralSettings>(loadSavedGeneralSettings);
+  const [alertReportSettings, setAlertReportSettings] = useState<AlertReportSettings>(
+    loadSavedAlertReportSettings
+  );
+  const [openLiveViewIds, setOpenLiveViewIds] = useState<Record<string, boolean>>({});
+  const [globalAlarmMuted, setGlobalAlarmMuted] = useState<boolean>(false);
+  const [installPromptEvent, setInstallPromptEvent] =
+    useState<BeforeInstallPromptEvent | null>(null);
+  const [isPwaInstalled, setIsPwaInstalled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.matchMedia?.('(display-mode: standalone)').matches ?? false;
+  });
+  const savedGrid = useMemo(loadSavedGridLayout, []);
+  const [windowCount, setWindowCount] = useState<number>(savedGrid.windowCount);
+  const [gridCols, setGridCols] = useState<1 | 2 | 3 | 4>(savedGrid.gridCols);
+  const [cameraPage, setCameraPage] = useState<number>(1);
+  const [draggedRoomId, setDraggedRoomId] = useState<string | null>(null);
+  const [dropTargetRoomId, setDropTargetRoomId] = useState<string | null>(null);
+
+  // AI & Detection controls
+  const savedSens = useMemo(loadSavedSensitivity, []);
+  const [minConfidence, setMinConfidence] = useState<number>(savedSens.minConfidence);
+  const [showBelowThreshold, setShowBelowThreshold] = useState<boolean>(savedSens.showBelowThreshold);
+  const [stabilizationLevel, setStabilizationLevel] = useState<StabilizationLevel>(
+    savedSens.stabilizationLevel
+  );
+  const [modelBase, setModelBase] = useState<DetectorModelBase>(savedSens.modelBase);
+  const [restrictedModelBase, setRestrictedModelBase] = useState<DetectorModelBase>(
+    savedSens.restrictedModelBase
+  );
+  const [detectorStatus, setDetectorStatus] = useState<DetectorStatus>({
+    state: 'loading',
+    backend: 'initializing',
+    modelBase: savedSens.modelBase,
+  });
+  const [detectionIntervalMs, setDetectionIntervalMs] = useState<number>(800);
+  const [showBoxes, setShowBoxes] = useState<boolean>(true);
+
+  // Filters & Modals
+  const [searchQuery, setSearchQuery] = useState('');
+  const [floorFilter, setFloorFilter] = useState('ALL');
+  const [selectedChartRoomId, setSelectedChartRoomId] = useState<string | null>(null);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingRoom, setEditingRoom] = useState<RoomConfig | null>(null);
+  const [inspectedRoomId, setInspectedRoomId] = useState<string | null>(null);
+
+  // RTSP Bridge Server Health
+  const [rtspHealth, setRtspHealth] = useState<RtspHealth>({
+    checked: false,
+    ok: false,
+    ffmpegAvailable: false,
+    ffmpegSource: null,
+    activeStreams: 0,
+  });
+
+  const prevOverCapRef = useRef<Record<string, boolean>>({});
+  const roomsRef = useRef(rooms);
+  roomsRef.current = rooms;
+  const telemetryRef = useRef(telemetryMap);
+  telemetryRef.current = telemetryMap;
+  const globalAlarmMutedRef = useRef(globalAlarmMuted);
+  globalAlarmMutedRef.current = globalAlarmMuted;
+  const alertReportSettingsRef = useRef(alertReportSettings);
+  alertReportSettingsRef.current = alertReportSettings;
+
+  // Check existing login session on startup
+  useEffect(() => {
+    let mounted = true;
+    fetchCurrentUser()
+      .then((user) => {
+        if (!mounted) return;
+        setCurrentUser(user);
+        setAuthChecked(true);
+      })
+      .catch(() => {
+        if (!mounted) return;
+        setCurrentUser(null);
+        setAuthChecked(true);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const handleLogout = async () => {
+    await logoutApi();
+    setCurrentUser(null);
+    setActiveTab('dashboard');
+    setOpenLiveViewIds({});
+  };
+
+  // Save rooms to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(rooms));
+    } catch {
+      // ignore
+    }
+  }, [rooms]);
+
+  // Sync theme attribute & Cyberpunk neon CSS variables on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    root.dataset.cyberBg =
+      theme === 'cyberpunk' && generalSettings.cyberBgImageDataUrl ? 'on' : 'off';
+    root.dataset.cyberScanlines = generalSettings.cyberScanlines ? 'on' : 'off';
+
+    const intensity = Math.max(0, Math.min(2, Number(generalSettings.cyberNeonIntensity) || 0));
+    root.style.setProperty('--cp-yellow', generalSettings.cyberPrimaryNeon || '#f3e600');
+    root.style.setProperty(
+      '--cp-yellow-rgb',
+      hexToRgbTriplet(generalSettings.cyberPrimaryNeon || '#f3e600', '243 230 0')
+    );
+    root.style.setProperty('--cp-cyan', generalSettings.cyberSecondaryNeon || '#04daf6');
+    root.style.setProperty(
+      '--cp-cyan-rgb',
+      hexToRgbTriplet(generalSettings.cyberSecondaryNeon || '#04daf6', '4 218 246')
+    );
+    root.style.setProperty('--cp-red', generalSettings.cyberAlertNeon || '#ff003c');
+    root.style.setProperty(
+      '--cp-red-rgb',
+      hexToRgbTriplet(generalSettings.cyberAlertNeon || '#ff003c', '255 0 60')
+    );
+    root.style.setProperty('--cp-intensity', String(intensity));
+    root.style.setProperty('--cp-glow-sm', `${Math.round(10 * intensity)}px`);
+    root.style.setProperty('--cp-glow-md', `${Math.round(18 * intensity)}px`);
+    root.style.setProperty('--cp-glow-lg', `${Math.round(28 * intensity)}px`);
+
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute(
+        'content',
+        theme === 'light' ? '#ffffff' : theme === 'cyberpunk' ? '#050608' : '#090d16'
+      );
+    }
+
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore
+    }
+  }, [
+    theme,
+    generalSettings.cyberPrimaryNeon,
+    generalSettings.cyberSecondaryNeon,
+    generalSettings.cyberAlertNeon,
+    generalSettings.cyberNeonIntensity,
+    generalSettings.cyberBgImageDataUrl,
+    generalSettings.cyberScanlines,
+  ]);
+
+  // Listen for browser PWA install prompt
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPromptEvent(e as BeforeInstallPromptEvent);
+    };
+    const onInstalled = () => {
+      setIsPwaInstalled(true);
+      setInstallPromptEvent(null);
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, []);
+
+  const handleInstallPwa = async () => {
+    if (!installPromptEvent) return;
+    await installPromptEvent.prompt();
+    const choice = await installPromptEvent.userChoice.catch(() => null);
+    if (choice?.outcome === 'accepted') {
+      setIsPwaInstalled(true);
+    }
+    setInstallPromptEvent(null);
+  };
+
+  // Save general settings to localStorage & sync document title
+  useEffect(() => {
+    try {
+      localStorage.setItem(GENERAL_SETTINGS_STORAGE_KEY, JSON.stringify(generalSettings));
+    } catch {
+      // ignore
+    }
+    if (generalSettings.appTitle.trim()) {
+      document.title = generalSettings.appTitle.trim();
+    }
+  }, [generalSettings]);
+
+  // Save WA / Telegram alert report settings to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(ALERT_REPORT_STORAGE_KEY, JSON.stringify(alertReportSettings));
+    } catch {
+      // ignore
+    }
+  }, [alertReportSettings]);
+
+  // Save grid layout preferences to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(GRID_STORAGE_KEY, JSON.stringify({ windowCount, gridCols }));
+    } catch {
+      // ignore
+    }
+  }, [windowCount, gridCols]);
+
+  // Save sensitivity & stabilization preferences to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        SETTINGS_STORAGE_KEY,
+        JSON.stringify({
+          minConfidence,
+          showBelowThreshold,
+          stabilizationLevel,
+          modelBase,
+          restrictedModelBase,
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }, [minConfidence, showBelowThreshold, stabilizationLevel, modelBase, restrictedModelBase]);
+
+  // Preload Restricted Area model in the background if different from global model
+  useEffect(() => {
+    const hasRestricted = rooms.some((r) => r.isRestrictedArea);
+    if (!hasRestricted) return;
+    if (restrictedModelBase !== modelBase) {
+      loadPersonDetector(restrictedModelBase).catch(() => undefined);
+    }
+  }, [rooms, restrictedModelBase, modelBase]);
+
+  // Load TensorFlow.js COCO-SSD model on startup or when modelBase changes
+  useEffect(() => {
+    let mounted = true;
+    setDetectorStatus({ state: 'loading', backend: 'initializing', modelBase });
+
+    loadPersonDetector(modelBase)
+      .then(({ backend, modelBase: loadedBase }) => {
+        if (!mounted) return;
+        setDetectorStatus({ state: 'ready', backend, modelBase: loadedBase });
+        setEvents((prev) => [
+          {
+            id: `sys-${Date.now()}`,
+            timestamp: Date.now(),
+            roomId: 'system',
+            roomName: 'AI Engine',
+            type: 'system',
+            message: `Model ${loadedBase === 'mobilenet_v2' ? 'Akurat (MobileNetV2)' : 'Ringan (Lite)'} · ${backend.toUpperCase()} siap. Hanya menghitung objek person.`,
+          },
+          ...prev.slice(0, 49),
+        ]);
+      })
+      .catch((err) => {
+        if (!mounted) return;
+        setDetectorStatus({
+          state: 'error',
+          backend: 'none',
+          modelBase,
+          error: err instanceof Error ? err.message : 'Gagal memuat model AI',
+        });
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, [modelBase]);
+
+  // Poll RTSP Bridge server health
+  useEffect(() => {
+    const checkHealth = async () => {
+      try {
+        const res = await fetch('/api/health');
+        if (!res.ok) throw new Error('HTTP error');
+        const data = await res.json();
+        setRtspHealth({
+          checked: true,
+          ok: Boolean(data.ok),
+          ffmpegAvailable: Boolean(data.ffmpegAvailable),
+          ffmpegSource: data.ffmpegSource ?? null,
+          activeStreams: Number(data.activeStreams) || 0,
+        });
+      } catch {
+        setRtspHealth({
+          checked: true,
+          ok: false,
+          ffmpegAvailable: false,
+          ffmpegSource: null,
+          activeStreams: 0,
+        });
+      }
+    };
+
+    checkHealth();
+    const timer = setInterval(checkHealth, 8000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Handle per-room telemetry updates
+  const handleTelemetry = useCallback((roomId: string, update: Partial<RoomTelemetry>) => {
+    setTelemetryMap((prev) => {
+      const existing = prev[roomId];
+      const nextCount = update.personCount ?? existing?.personCount ?? 0;
+      const nextPeak = Math.max(existing?.peakToday ?? 0, nextCount);
+
+      const merged: RoomTelemetry = {
+        roomId,
+        personCount: nextCount,
+        rawPersonCount: update.rawPersonCount ?? existing?.rawPersonCount,
+        outsideZoneCount: update.outsideZoneCount ?? existing?.outsideZoneCount ?? 0,
+        outsideZoneDetections:
+          update.outsideZoneDetections ?? existing?.outsideZoneDetections ?? [],
+        ignoredNonPersonCount: update.ignoredNonPersonCount ?? existing?.ignoredNonPersonCount ?? 0,
+        detections: update.detections ?? existing?.detections ?? [],
+        belowThresholdDetections:
+          update.belowThresholdDetections ?? existing?.belowThresholdDetections ?? [],
+        motionDetected: update.motionDetected ?? existing?.motionDetected ?? false,
+        motionPercent: update.motionPercent ?? existing?.motionPercent ?? 0,
+        motionBoxes: update.motionBoxes ?? existing?.motionBoxes ?? [],
+        restrictedMovingCount: update.restrictedMovingCount ?? existing?.restrictedMovingCount ?? 0,
+        effectiveThreshold: update.effectiveThreshold ?? existing?.effectiveThreshold ?? minConfidence,
+        sourceWidth: update.sourceWidth ?? existing?.sourceWidth ?? 640,
+        sourceHeight: update.sourceHeight ?? existing?.sourceHeight ?? 360,
+        status: update.status ?? existing?.status ?? 'idle',
+        statusMessage: update.statusMessage ?? existing?.statusMessage,
+        lastUpdated: update.lastUpdated ?? Date.now(),
+        avgConfidence: update.avgConfidence ?? existing?.avgConfidence ?? 0,
+        peakToday: nextPeak,
+      };
+
+      // Check capacity alert transitions
+      const room = roomsRef.current.find((r) => r.id === roomId);
+      if (room) {
+        const isFull = nextCount >= room.capacity && room.capacity > 0;
+        const wasFull = Boolean(prevOverCapRef.current[roomId]);
+        if (isFull && !wasFull) {
+          prevOverCapRef.current[roomId] = true;
+          const capMsg =
+            nextCount > room.capacity
+              ? `Melebihi kapasitas! ${nextCount} orang terdeteksi (maks ${room.capacity}).`
+              : `Ruangan penuh: ${nextCount}/${room.capacity} orang terdeteksi.`;
+          setEvents((ev) => [
+            {
+              id: `alert-${roomId}-${Date.now()}`,
+              timestamp: Date.now(),
+              roomId,
+              roomName: room.name,
+              type: 'alert',
+              message: capMsg,
+              personCount: nextCount,
+              capacity: room.capacity,
+            },
+            ...ev.slice(0, 49),
+          ]);
+          setAlerts((prevAlerts) => [
+            {
+              id: `cap-${roomId}-${Date.now()}`,
+              timestamp: Date.now(),
+              roomId,
+              roomName: room.name,
+              floor: room.floor,
+              personCount: nextCount,
+              maxConfidence: merged.avgConfidence,
+              acknowledged: false,
+              kind: 'capacity',
+              message: capMsg,
+            },
+            ...prevAlerts.slice(0, 99),
+          ]);
+        } else if (!isFull && wasFull) {
+          prevOverCapRef.current[roomId] = false;
+          setEvents((ev) => [
+            {
+              id: `norm-${roomId}-${Date.now()}`,
+              timestamp: Date.now(),
+              roomId,
+              roomName: room.name,
+              type: 'update',
+              message: `Okupansi kembali normal (${nextCount}/${room.capacity} orang).`,
+              personCount: nextCount,
+              capacity: room.capacity,
+            },
+            ...ev.slice(0, 49),
+          ]);
+        }
+      }
+
+      return { ...prev, [roomId]: merged };
+    });
+  }, []);
+
+  // Record occupancy history every 3 seconds
+  useEffect(() => {
+    const sample = () => {
+      const currentRooms = roomsRef.current;
+      const currentTele = telemetryRef.current;
+      const byRoom: Record<string, number> = {};
+      let total = 0;
+
+      for (const r of currentRooms) {
+        const count = r.enabled ? currentTele[r.id]?.personCount ?? 0 : 0;
+        byRoom[r.id] = count;
+        total += count;
+      }
+
+      const now = Date.now();
+      const label = new Date(now).toLocaleTimeString('id-ID', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+
+      setHistory((prev) => [...prev.slice(-29), { timestamp: now, label, total, byRoom }]);
+    };
+
+    const initial = setTimeout(sample, 1000);
+    const interval = setInterval(sample, 3000);
+    return () => {
+      clearTimeout(initial);
+      clearInterval(interval);
+    };
+  }, []);
+
+  // Derived KPI metrics
+  const metrics = useMemo(() => {
+    let totalPersons = 0;
+    let totalCapacity = 0;
+    let activeCameras = 0;
+    let alertRooms = 0;
+    let totalIgnored = 0;
+
+    for (const r of rooms) {
+      totalCapacity += r.capacity;
+      const tele = telemetryMap[r.id];
+      const count = r.enabled ? tele?.personCount ?? 0 : 0;
+      totalPersons += count;
+      totalIgnored += r.enabled ? tele?.ignoredNonPersonCount ?? 0 : 0;
+      if (r.enabled && tele?.status === 'live') activeCameras += 1;
+      if (r.enabled && count >= r.capacity) alertRooms += 1;
+    }
+
+    const overallPercent = totalCapacity > 0 ? Math.round((totalPersons / totalCapacity) * 100) : 0;
+    return { totalPersons, totalCapacity, activeCameras, alertRooms, overallPercent, totalIgnored };
+  }, [rooms, telemetryMap]);
+
+  const floors = useMemo(() => {
+    const set = new Set(rooms.map((r) => r.floor));
+    return ['ALL', ...Array.from(set)];
+  }, [rooms]);
+
+  const filteredRooms = useMemo(() => {
+    return rooms.filter((r) => {
+      const matchFloor = floorFilter === 'ALL' || r.floor === floorFilter;
+      const q = searchQuery.trim().toLowerCase();
+      const matchSearch =
+        !q || r.name.toLowerCase().includes(q) || r.floor.toLowerCase().includes(q);
+      return matchFloor && matchSearch;
+    });
+  }, [rooms, floorFilter, searchQuery]);
+
+  const handleIntrusionAlert = useCallback(
+    (payload: {
+      room: RoomConfig;
+      personCount: number;
+      maxConfidence: number;
+      snapshotDataUrl?: string;
+    }) => {
+      const { room, personCount, maxConfidence, snapshotDataUrl } = payload;
+      const now = Date.now();
+      const msg = `INTRUSI AREA TERLARANG! Terdeteksi ${personCount} orang bergerak di ${room.name} (Kemiripan + Gerak terpenuhi).`;
+      const record: IntrusionAlertRecord = {
+        id: `intr-${room.id}-${now}`,
+        timestamp: now,
+        roomId: room.id,
+        roomName: room.name,
+        floor: room.floor,
+        personCount,
+        maxConfidence,
+        snapshotDataUrl,
+        acknowledged: false,
+        kind: 'restricted',
+        message: msg,
+      };
+
+      setAlerts((prev) => [record, ...prev.slice(0, 99)]);
+
+      // Pin persistent popup on dashboard until operator explicitly clicks "Open View"
+      setPendingPopups((prev) => ({
+        ...prev,
+        [room.id]: record,
+      }));
+
+      setEvents((ev) => [
+        {
+          id: `ev-intr-${room.id}-${now}`,
+          timestamp: now,
+          roomId: room.id,
+          roomName: room.name,
+          type: 'alert',
+          message: msg,
+          personCount,
+          capacity: room.capacity,
+        },
+        ...ev.slice(0, 49),
+      ]);
+
+      if (!globalAlarmMutedRef.current && (room.alertSoundEnabled ?? true)) {
+        playRestrictedAreaAlarm();
+      }
+      sendBrowserIntrusionNotification(room.name, personCount);
+
+      // Automatically dispatch screenshot report to Telegram and/or WhatsApp if configured
+      const reportCfg = alertReportSettingsRef.current;
+      const targetChannels = resolveReportChannels(room, reportCfg);
+      if (targetChannels.length > 0) {
+        sendAlertScreenshotReport(targetChannels, reportCfg, {
+          roomName: room.name,
+          floor: room.floor,
+          personCount,
+          maxConfidence,
+          timestamp: now,
+          snapshotDataUrl,
+        }).then((res) => {
+          setAlerts((prev) =>
+            prev.map((a) =>
+              a.id === record.id
+                ? { ...a, deliveryStatus: { ...a.deliveryStatus, ...res.results } }
+                : a
+            )
+          );
+        });
+      }
+    },
+    []
+  );
+
+  const handleManualSendReport = useCallback(
+    async (alert: IntrusionAlertRecord, channel: DispatchChannel) => {
+      const cfg = alertReportSettingsRef.current;
+      const res = await sendAlertScreenshotReport([channel], cfg, {
+        roomName: alert.roomName,
+        floor: alert.floor,
+        personCount: alert.personCount,
+        maxConfidence: alert.maxConfidence,
+        timestamp: alert.timestamp,
+        snapshotDataUrl: alert.snapshotDataUrl,
+      });
+      const fallbackStatus =
+        res.results[channel] ?? {
+          ok: res.ok,
+          message: res.error || (res.ok ? 'Terkirim' : 'Gagal mengirim'),
+        };
+      setAlerts((prev) =>
+        prev.map((a) =>
+          a.id === alert.id
+            ? {
+                ...a,
+                deliveryStatus: {
+                  ...a.deliveryStatus,
+                  [channel]: fallbackStatus,
+                },
+              }
+            : a
+        )
+      );
+    },
+    []
+  );
+
+  const handleToggleMotion = useCallback((roomId: string) => {
+    setRooms((prev) =>
+      prev.map((r) =>
+        r.id === roomId && r.isRestrictedArea
+          ? {
+              ...r,
+              motionDetectionEnabled: !(r.motionDetectionEnabled ?? true),
+              motionSensitivity: r.motionSensitivity ?? 0.5,
+            }
+          : r
+      )
+    );
+  }, []);
+
+  const handleToggleLiveView = useCallback((roomId: string) => {
+    setOpenLiveViewIds((prev) => {
+      const willOpen = !prev[roomId];
+      if (willOpen) {
+        setPendingPopups((p) => {
+          if (!p[roomId]) return p;
+          const next = { ...p };
+          delete next[roomId];
+          return next;
+        });
+      }
+      return { ...prev, [roomId]: willOpen };
+    });
+  }, []);
+
+  const handleOpenRoomLiveView = useCallback((roomId: string) => {
+    setActiveTab('dashboard');
+    setOpenLiveViewIds((prev) => ({ ...prev, [roomId]: true }));
+    // Dismiss persistent popup ONLY when Open View is clicked, and mark alerts for this room as viewed
+    setPendingPopups((prev) => {
+      if (!prev[roomId]) return prev;
+      const next = { ...prev };
+      delete next[roomId];
+      return next;
+    });
+    setAlerts((prev) =>
+      prev.map((a) =>
+        a.roomId === roomId && (a.kind === 'restricted' || a.kind === 'motion')
+          ? { ...a, acknowledged: true }
+          : a
+      )
+    );
+    // Jump automatically to the page that contains this camera when paginated
+    if (windowCount > 0) {
+      const idx = roomsRef.current.findIndex((r) => r.id === roomId);
+      if (idx >= 0) {
+        setCameraPage(Math.floor(idx / windowCount) + 1);
+      }
+    }
+    // Smoothly scroll the target camera card into view
+    setTimeout(() => {
+      document.getElementById(`room-card-${roomId}`)?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'center',
+      });
+    }, 80);
+  }, [windowCount]);
+
+  const handleUpdateZone = useCallback((roomId: string, zone: DetectionZone) => {
+    setRooms((prev) =>
+      prev.map((r) => (r.id === roomId ? { ...r, detectionZone: zone } : r))
+    );
+  }, []);
+
+  const handleDragStartCard = useCallback((roomId: string) => {
+    setDraggedRoomId(roomId);
+  }, []);
+
+  const handleDragOverCard = useCallback((roomId: string) => {
+    setDropTargetRoomId((prev) => (prev === roomId ? prev : roomId));
+  }, []);
+
+  const handleDropCard = useCallback(
+    (targetRoomId: string) => {
+      setDraggedRoomId((srcId) => {
+        if (srcId && srcId !== targetRoomId) {
+          setRooms((prev) => {
+            const fromIdx = prev.findIndex((r) => r.id === srcId);
+            const toIdx = prev.findIndex((r) => r.id === targetRoomId);
+            if (fromIdx === -1 || toIdx === -1) return prev;
+            const next = [...prev];
+            const [moved] = next.splice(fromIdx, 1);
+            next.splice(toIdx, 0, moved);
+            return next;
+          });
+        }
+        return null;
+      });
+      setDropTargetRoomId(null);
+    },
+    []
+  );
+
+  const handleDragEndCard = useCallback(() => {
+    setDraggedRoomId(null);
+    setDropTargetRoomId(null);
+  }, []);
+
+  const handleReorderRooms = useCallback((orderedVisibleIds: string[]) => {
+    setRooms((prev) => {
+      const visibleSet = new Set(orderedVisibleIds);
+      const byId = new Map(prev.map((r) => [r.id, r]));
+      const reorderedVisible = orderedVisibleIds
+        .map((id) => byId.get(id))
+        .filter((r): r is RoomConfig => Boolean(r));
+      let visCursor = 0;
+      return prev.map((r) => (visibleSet.has(r.id) ? reorderedVisible[visCursor++] : r));
+    });
+  }, []);
+
+  const handleSelectWindowPreset = (count: number) => {
+    setWindowCount(count);
+    setCameraPage(1);
+    if (count === 1) setGridCols(1);
+    else if (count === 2 || count === 4) setGridCols(2);
+    else if (count === 6 || count === 9) setGridCols(3);
+    else if (count === 12) setGridCols(4);
+  };
+
+  const totalCameraPages = useMemo(() => {
+    if (windowCount <= 0) return 1;
+    return Math.max(1, Math.ceil(filteredRooms.length / windowCount));
+  }, [filteredRooms.length, windowCount]);
+
+  const safeCameraPage = Math.min(cameraPage, totalCameraPages);
+
+  useEffect(() => {
+    if (cameraPage > totalCameraPages) {
+      setCameraPage(totalCameraPages);
+    }
+  }, [cameraPage, totalCameraPages]);
+
+  const visibleRoomIdSet = useMemo(() => {
+    if (windowCount <= 0) {
+      return new Set(filteredRooms.map((r) => r.id));
+    }
+    const start = (safeCameraPage - 1) * windowCount;
+    const end = start + windowCount;
+    return new Set(filteredRooms.slice(start, end).map((r) => r.id));
+  }, [filteredRooms, windowCount, safeCameraPage]);
+
+  const gridColsClass =
+    gridCols === 1
+      ? 'grid-cols-1'
+      : gridCols === 2
+      ? 'grid-cols-1 md:grid-cols-2'
+      : gridCols === 3
+      ? 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3'
+      : 'grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4';
+
+  const handleSaveRoom = useCallback((room: RoomConfig) => {
+    setRooms((prev) => {
+      const exists = prev.some((r) => r.id === room.id);
+      if (exists) {
+        return prev.map((r) => (r.id === room.id ? room : r));
+      }
+      return [...prev, room];
+    });
+    setEvents((ev) => [
+      {
+        id: `cam-${Date.now()}`,
+        timestamp: Date.now(),
+        roomId: room.id,
+        roomName: room.name,
+        type: 'camera',
+        message: `Konfigurasi ruangan diperbarui (sumber: ${room.sourceType.toUpperCase()}${
+          room.isRestrictedArea ? ', Restricted Area AKTIF' : ''
+        }).`,
+      },
+      ...ev.slice(0, 49),
+    ]);
+  }, []);
+
+  const handleQuickSourceChange = useCallback((roomId: string, sourceType: CameraSourceType) => {
+    setRooms((prev) =>
+      prev.map((r) => (r.id === roomId ? { ...r, sourceType, enabled: true } : r))
+    );
+  }, []);
+
+  const handleToggleEnabled = useCallback((roomId: string) => {
+    setRooms((prev) => prev.map((r) => (r.id === roomId ? { ...r, enabled: !r.enabled } : r)));
+  }, []);
+
+  const handleDeleteRoom = useCallback((roomId: string) => {
+    setRooms((prev) => {
+      const target = prev.find((r) => r.id === roomId);
+      if (target?.sourceType === 'rtsp' && target.rtspUrl.trim()) {
+        fetch('/api/rtsp/stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: target.rtspUrl.trim() }),
+        }).catch(() => undefined);
+      }
+      return prev.filter((r) => r.id !== roomId);
+    });
+    setTelemetryMap((prev) => {
+      const next = { ...prev };
+      delete next[roomId];
+      return next;
+    });
+    setOpenLiveViewIds((prev) => {
+      const next = { ...prev };
+      delete next[roomId];
+      return next;
+    });
+    setPendingPopups((prev) => {
+      if (!prev[roomId]) return prev;
+      const next = { ...prev };
+      delete next[roomId];
+      return next;
+    });
+  }, []);
+
+  const handleEditRoomClick = useCallback((r: RoomConfig) => {
+    setEditingRoom(r);
+    setModalOpen(true);
+  }, []);
+
+  const handleInspectRoomClick = useCallback((r: RoomConfig) => {
+    setInspectedRoomId(r.id);
+  }, []);
+
+  const activeIntrusionRooms = useMemo(() => {
+    return rooms.filter((r) => {
+      if (!r.enabled || !isRestrictedScheduleActive(r)) return false;
+      const movingCnt = telemetryMap[r.id]?.restrictedMovingCount ?? 0;
+      return movingCnt > 0;
+    });
+  }, [rooms, telemetryMap]);
+
+  const pendingPopupList = useMemo(
+    () => Object.values(pendingPopups).sort((a, b) => b.timestamp - a.timestamp),
+    [pendingPopups]
+  );
+
+  const unreadAlertsCount = useMemo(
+    () => alerts.filter((a) => !a.acknowledged).length,
+    [alerts]
+  );
+
+  const openLiveCount = useMemo(
+    () => rooms.filter((r) => Boolean(openLiveViewIds[r.id])).length,
+    [rooms, openLiveViewIds]
+  );
+
+  const handleExportFullBackup = useCallback(() => {
+    const payload = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      rooms,
+      generalSettings,
+      alertReportSettings,
+      theme,
+      detection: {
+        minConfidence,
+        showBelowThreshold,
+        stabilizationLevel,
+        modelBase,
+        restrictedModelBase,
+        detectionIntervalMs,
+      },
+      grid: {
+        windowCount,
+        gridCols,
+      },
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `roomsight-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [
+    rooms,
+    generalSettings,
+    alertReportSettings,
+    theme,
+    minConfidence,
+    showBelowThreshold,
+    stabilizationLevel,
+    modelBase,
+    restrictedModelBase,
+    detectionIntervalMs,
+    windowCount,
+    gridCols,
+  ]);
+
+  const handleImportFullBackup = useCallback((jsonText: string) => {
+    try {
+      const data = JSON.parse(jsonText);
+      if (!data || typeof data !== 'object') {
+        return { ok: false, message: 'Format file backup JSON tidak valid.' };
+      }
+      if (Array.isArray(data.rooms) && data.rooms.length > 0) {
+        setRooms(data.rooms);
+      }
+      if (data.generalSettings && typeof data.generalSettings === 'object') {
+        setGeneralSettings({ ...DEFAULT_GENERAL_SETTINGS, ...data.generalSettings });
+      }
+      if (data.alertReportSettings && typeof data.alertReportSettings === 'object') {
+        setAlertReportSettings((prev) => ({ ...prev, ...data.alertReportSettings }));
+      }
+      if (data.theme === 'light' || data.theme === 'dark' || data.theme === 'cyberpunk') {
+        setTheme(data.theme);
+      }
+      if (data.detection && typeof data.detection === 'object') {
+        const d = data.detection;
+        if (typeof d.minConfidence === 'number') setMinConfidence(d.minConfidence);
+        if (typeof d.showBelowThreshold === 'boolean') setShowBelowThreshold(d.showBelowThreshold);
+        if (
+          d.stabilizationLevel === 'off' ||
+          d.stabilizationLevel === 'light' ||
+          d.stabilizationLevel === 'balanced' ||
+          d.stabilizationLevel === 'strong'
+        ) {
+          setStabilizationLevel(d.stabilizationLevel);
+        }
+        if (d.modelBase === 'mobilenet_v2' || d.modelBase === 'lite_mobilenet_v2') {
+          setModelBase(d.modelBase);
+        }
+        if (
+          d.restrictedModelBase === 'mobilenet_v2' ||
+          d.restrictedModelBase === 'lite_mobilenet_v2'
+        ) {
+          setRestrictedModelBase(d.restrictedModelBase);
+        }
+        if (typeof d.detectionIntervalMs === 'number') {
+          setDetectionIntervalMs(d.detectionIntervalMs);
+        }
+      }
+      if (data.grid && typeof data.grid === 'object') {
+        if (typeof data.grid.windowCount === 'number') setWindowCount(data.grid.windowCount);
+        if ([1, 2, 3, 4].includes(data.grid.gridCols)) setGridCols(data.grid.gridCols);
+      }
+      return {
+        ok: true,
+        message: `Konfigurasi berhasil dipulihkan (${Array.isArray(data.rooms) ? data.rooms.length : 0} ruangan/CCTV, tema, zona, dan pengaturan laporan).`,
+      };
+    } catch {
+      return { ok: false, message: 'File JSON rusak atau bukan file backup RoomSight.' };
+    }
+  }, []);
+
+  const handleResetDemo = () => {
+    setRooms(DEFAULT_ROOMS);
+    setFloorFilter('ALL');
+    setSearchQuery('');
+  };
+
+  const handleExportCsv = () => {
+    const headers = [
+      'Waktu',
+      'Ruangan',
+      'Lantai',
+      'Sumber Kamera',
+      'Orang Terdeteksi',
+      'Kapasitas',
+      'Okupansi (%)',
+      'Status',
+      'Objek Non-Orang Diabaikan',
+      'Puncak Hari Ini',
+    ];
+
+    const timestamp = new Date().toISOString();
+    const rows = rooms.map((r) => {
+      const tele = telemetryMap[r.id];
+      const count = r.enabled ? tele?.personCount ?? 0 : 0;
+      const occ = getOccupancyLevel(count, r.capacity);
+      return [
+        timestamp,
+        `"${r.name.replace(/"/g, '""')}"`,
+        `"${r.floor.replace(/"/g, '""')}"`,
+        r.sourceType.toUpperCase(),
+        count,
+        r.capacity,
+        occ.percent,
+        occ.label,
+        tele?.ignoredNonPersonCount ?? 0,
+        tele?.peakToday ?? count,
+      ].join(',');
+    });
+
+    const csv = [headers.join(','), ...rows].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `occupancy-report-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const inspectedRoom = rooms.find((r) => r.id === inspectedRoomId) ?? null;
+  const globalSensMeta = getSensitivityMeta(minConfidence);
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-surface-950 text-slate-200 flex flex-col items-center justify-center gap-3">
+        <Loader2 className="w-7 h-7 animate-spin text-cyan-400" />
+        <p className="text-xs text-slate-400">Memeriksa sesi login...</p>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <>
+        {theme === 'cyberpunk' && generalSettings.cyberBgImageDataUrl && (
+          <div
+            aria-hidden="true"
+            className="fixed inset-0 z-0 pointer-events-none bg-cover bg-center"
+            style={{
+              backgroundImage: `url(${generalSettings.cyberBgImageDataUrl})`,
+              opacity: generalSettings.cyberBgOpacity,
+              filter:
+                generalSettings.cyberBgBlur > 0
+                  ? `blur(${generalSettings.cyberBgBlur}px)`
+                  : undefined,
+            }}
+          />
+        )}
+        <LoginView
+          generalSettings={generalSettings}
+          onLoginSuccess={(user) => {
+            setCurrentUser(user);
+            setActiveTab('dashboard');
+          }}
+        />
+      </>
+    );
+  }
+
+  const canManageRooms = currentUser.role === 'admin' || currentUser.role === 'operator';
+  const canOpenSettings = currentUser.role === 'admin';
+
+  return (
+    <div className="min-h-screen bg-surface-950 text-slate-100 flex flex-col relative">
+      {/* Optional User-Uploaded Custom Cyberpunk Background Layer */}
+      {theme === 'cyberpunk' && generalSettings.cyberBgImageDataUrl && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-0 pointer-events-none bg-cover bg-center transition-all duration-300"
+          style={{
+            backgroundImage: `url(${generalSettings.cyberBgImageDataUrl})`,
+            opacity: generalSettings.cyberBgOpacity,
+            filter:
+              generalSettings.cyberBgBlur > 0
+                ? `blur(${generalSettings.cyberBgBlur}px)`
+                : undefined,
+          }}
+        />
+      )}
+
+      {/* Top Navbar */}
+      <header className="sticky top-0 z-30 bg-surface-950/90 backdrop-blur-md border-b border-slate-800/80">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <BrandLogo settings={generalSettings} size="md" />
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-base sm:text-lg font-bold tracking-tight text-white">
+                  {generalSettings.appTitle || DEFAULT_GENERAL_SETTINGS.appTitle}
+                </h1>
+                {generalSettings.headerBadgeText.trim() && (
+                  <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-[11px] font-medium text-cyan-300">
+                    <ShieldCheck className="w-3 h-3" />
+                    {generalSettings.headerBadgeText}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400">{generalSettings.appSubtitle}</p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Primary Navigation: Dashboard vs Peringatan vs General Setting */}
+            <div className="flex items-center bg-surface-900 p-1 rounded-xl border border-slate-800 mr-1">
+              <button
+                type="button"
+                onClick={() => setActiveTab('dashboard')}
+                className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                  activeTab === 'dashboard'
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <LayoutDashboard className="w-3.5 h-3.5" />
+                {generalSettings.navDashboardLabel || 'Dashboard'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('alerts')}
+                className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                  activeTab === 'alerts'
+                    ? 'bg-rose-500/25 text-rose-200'
+                    : activeIntrusionRooms.length > 0
+                    ? 'text-rose-300 hover:bg-rose-500/15'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                {generalSettings.navAlertsLabel || 'Peringatan'}
+                {(unreadAlertsCount > 0 || activeIntrusionRooms.length > 0) && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none ${
+                      activeIntrusionRooms.length > 0
+                        ? 'bg-rose-500 text-white animate-pulse'
+                        : 'bg-rose-500/30 text-rose-200'
+                    }`}
+                  >
+                    {unreadAlertsCount || activeIntrusionRooms.length}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('users')}
+                className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                  activeTab === 'users'
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" />
+                {currentUser.role === 'admin' ? 'User' : 'Akun'}
+              </button>
+              {canOpenSettings && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('settings')}
+                  className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                    activeTab === 'settings'
+                      ? 'bg-slate-700/80 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  {generalSettings.navSettingsLabel || 'General Setting'}
+                </button>
+              )}
+            </div>
+
+            {/* Theme Switcher (Icon-Only: Terang, Gelap, Cyberpunk — tooltip shown on hover) */}
+            <div className="flex items-center gap-0.5 bg-surface-900 p-1 rounded-xl border border-slate-800">
+              {(
+                [
+                  { id: 'light', label: 'Tema: Mode Terang', icon: <Sun className="w-3.5 h-3.5" />, activeCls: 'bg-amber-500/20 text-amber-400' },
+                  { id: 'dark', label: 'Tema: Mode Gelap', icon: <Moon className="w-3.5 h-3.5" />, activeCls: 'bg-cyan-500/20 text-cyan-300' },
+                  { id: 'cyberpunk', label: 'Tema: Cyberpunk 2077 HUD', icon: <Zap className="w-3.5 h-3.5" />, activeCls: 'bg-yellow-400/25 text-yellow-300' },
+                ] as { id: AppTheme; label: string; icon: ReactNode; activeCls: string }[]
+              ).map((t) => (
+                <HeaderIconTip key={t.id} label={t.label}>
+                  <button
+                    type="button"
+                    aria-label={t.label}
+                    onClick={() => setTheme(t.id)}
+                    className={`p-1.5 rounded-lg transition ${
+                      theme === t.id
+                        ? t.activeCls
+                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
+                    }`}
+                  >
+                    {t.icon}
+                  </button>
+                </HeaderIconTip>
+              ))}
+            </div>
+
+            {/* Global Alarm Mute Quick Toggle (Icon-Only + Hover Tooltip) */}
+            <HeaderIconTip
+              label={
+                globalAlarmMuted
+                  ? 'Alarm Suara Dibungkam (klik untuk aktifkan)'
+                  : 'Alarm Suara Aktif (klik untuk bungkam)'
+              }
+            >
+              <button
+                type="button"
+                aria-label="Toggle alarm suara"
+                onClick={() => setGlobalAlarmMuted((m) => !m)}
+                className={`p-2 rounded-xl border transition ${
+                  globalAlarmMuted
+                    ? 'bg-slate-800 border-slate-700 text-slate-400'
+                    : 'bg-surface-900 border-slate-700 text-rose-400 hover:border-rose-500/50'
+                }`}
+              >
+                {globalAlarmMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </button>
+            </HeaderIconTip>
+
+            {/* AI Engine Status (Icon-Only + Hover Tooltip) */}
+            <HeaderIconTip
+              label={
+                detectorStatus.state === 'ready'
+                  ? `AI ${detectorStatus.modelBase === 'mobilenet_v2' ? 'Akurat (MobileNetV2)' : 'Ringan (Lite)'} · ${detectorStatus.backend.toUpperCase()} Siap`
+                  : detectorStatus.state === 'error'
+                  ? `AI Error: ${detectorStatus.error || 'Gagal memuat model'}`
+                  : 'Memuat Model AI TensorFlow.js...'
+              }
+            >
+              <div
+                aria-label="Status AI Engine"
+                className={`relative p-2 rounded-xl border cursor-default transition ${
+                  detectorStatus.state === 'ready'
+                    ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-400'
+                    : detectorStatus.state === 'error'
+                    ? 'bg-rose-500/10 border-rose-500/35 text-rose-400'
+                    : 'bg-amber-500/10 border-amber-500/35 text-amber-400'
+                }`}
+              >
+                <Cpu className="w-4 h-4" />
+                <span
+                  className={`absolute top-1 right-1 w-1.5 h-1.5 rounded-full ${
+                    detectorStatus.state === 'ready'
+                      ? 'bg-emerald-400'
+                      : detectorStatus.state === 'error'
+                      ? 'bg-rose-500'
+                      : 'bg-amber-400 animate-pulse'
+                  }`}
+                />
+              </div>
+            </HeaderIconTip>
+
+            {/* RTSP Bridge Status (Icon-Only + Hover Tooltip) */}
+            <HeaderIconTip
+              label={
+                rtspHealth.ok && rtspHealth.ffmpegAvailable
+                  ? `RTSP Bridge Siap (${rtspHealth.ffmpegSource} · ${rtspHealth.activeStreams} stream aktif)`
+                  : 'RTSP Bridge Offline — jalankan npm.cmd run dev'
+              }
+            >
+              <div
+                aria-label="Status RTSP Bridge"
+                className={`relative p-2 rounded-xl border cursor-default transition ${
+                  rtspHealth.ok && rtspHealth.ffmpegAvailable
+                    ? 'bg-violet-500/10 border-violet-500/35 text-violet-400'
+                    : 'bg-slate-800/80 border-slate-700 text-slate-400'
+                }`}
+              >
+                <Radio className="w-4 h-4" />
+                <span
+                  className={`absolute top-1 right-1 w-1.5 h-1.5 rounded-full ${
+                    rtspHealth.ok && rtspHealth.ffmpegAvailable
+                      ? 'bg-emerald-400'
+                      : 'bg-slate-500'
+                  }`}
+                />
+              </div>
+            </HeaderIconTip>
+
+            {/* PWA Install App Icon Button (appears automatically when installable) */}
+            {installPromptEvent && !isPwaInstalled && (
+              <HeaderIconTip label="Install sebagai Aplikasi Desktop / HP (PWA)">
+                <button
+                  type="button"
+                  aria-label="Install Aplikasi PWA"
+                  onClick={handleInstallPwa}
+                  className="p-2 rounded-xl border bg-cyan-500/15 border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/25 transition"
+                >
+                  <MonitorDown className="w-4 h-4" />
+                </button>
+              </HeaderIconTip>
+            )}
+
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export CSV
+            </button>
+
+            {canManageRooms && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingRoom(null);
+                  setModalOpen(true);
+                }}
+                className="px-3.5 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition shadow-md shadow-cyan-950/40"
+              >
+                <Plus className="w-4 h-4" />
+                {generalSettings.addRoomButtonLabel || 'Tambah Ruangan'}
+              </button>
+            )}
+
+            {/* Logout Button (Icon-Only + Hover Tooltip showing current user & role) */}
+            <HeaderIconTip
+              label={`Keluar (${currentUser.name} · @${currentUser.username} · ${currentUser.role})`}
+            >
+              <button
+                type="button"
+                aria-label="Logout"
+                onClick={handleLogout}
+                className="p-2 rounded-xl border bg-surface-900 border-slate-700 text-slate-300 hover:text-rose-400 hover:border-rose-500/40 transition"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            </HeaderIconTip>
+          </div>
+        </div>
+      </header>
+
+      <main className="relative z-10 flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
+        {/* Persistent Restricted Area Intrusion Banner (stays until Open View is clicked) */}
+        {pendingPopupList.length > 0 && (
+          <div className="bg-rose-950/65 border border-rose-500/80 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg shadow-rose-950/50">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-rose-500 text-white flex items-center justify-center animate-pulse shrink-0">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <div>
+                <p className="text-xs sm:text-sm font-bold text-rose-100">
+                  PERINGATAN KEAMANAN AKTIF ({pendingPopupList.length} Menunggu Ditinjau)
+                </p>
+                <p className="text-xs text-rose-200/90">
+                  Klik <strong className="text-white">Open View</strong> untuk membuka kamera dan menutup peringatan:{' '}
+                  {pendingPopupList
+                    .map((p) =>
+                      p.kind === 'motion'
+                        ? `${p.roomName} (Gerakan ${p.motionPercent ?? 0}% · ${new Date(p.timestamp).toLocaleTimeString('id-ID')})`
+                        : `${p.roomName} (${p.personCount} org · ${new Date(p.timestamp).toLocaleTimeString('id-ID')})`
+                    )
+                    .join(', ')}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {pendingPopupList.slice(0, 3).map((p) => (
+                <button
+                  key={p.roomId}
+                  type="button"
+                  onClick={() => handleOpenRoomLiveView(p.roomId)}
+                  className="px-3 py-1.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white text-xs font-semibold flex items-center gap-1.5 transition shadow-md"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Open View: {p.roomName}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setActiveTab('alerts')}
+                className="px-3 py-1.5 rounded-xl bg-surface-950/80 hover:bg-slate-900 border border-rose-500/40 text-xs text-rose-200 font-medium"
+              >
+                Menu Peringatan
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Restricted Area & Alerts Menu View */}
+        {activeTab === 'alerts' && (
+          <AlertsCenter
+            rooms={rooms}
+            telemetryMap={telemetryMap}
+            alerts={alerts}
+            globalAlarmMuted={globalAlarmMuted}
+            restrictedModelBase={restrictedModelBase}
+            reportSettings={alertReportSettings}
+            onChangeReportSettings={setAlertReportSettings}
+            onManualSendReport={handleManualSendReport}
+            onChangeRestrictedModelBase={setRestrictedModelBase}
+            onToggleGlobalMute={() => setGlobalAlarmMuted((m) => !m)}
+            onUpdateRoom={handleSaveRoom}
+            onEditRoom={handleEditRoomClick}
+            onOpenRoomLiveView={handleOpenRoomLiveView}
+            onAcknowledgeAlert={(id) =>
+              setAlerts((prev) =>
+                prev.map((a) => (a.id === id ? { ...a, acknowledged: true } : a))
+              )
+            }
+            onAcknowledgeAll={() =>
+              setAlerts((prev) => prev.map((a) => ({ ...a, acknowledged: true })))
+            }
+            onClearAlerts={() => setAlerts([])}
+          />
+        )}
+
+        {/* Users Management & Account View */}
+        {activeTab === 'users' && <UsersView currentUser={currentUser} />}
+
+        {/* General Settings View */}
+        {activeTab === 'settings' && canOpenSettings && (
+          <GeneralSettingsView
+            settings={generalSettings}
+            currentTheme={theme}
+            onSelectTheme={setTheme}
+            onChange={setGeneralSettings}
+            onReset={() => setGeneralSettings({ ...DEFAULT_GENERAL_SETTINGS })}
+            onExportFullBackup={handleExportFullBackup}
+            onImportFullBackup={handleImportFullBackup}
+          />
+        )}
+
+        {/* Dashboard View (kept mounted via CSS hidden when on Alerts/Settings tab so background AI detection NEVER stops!) */}
+        <div className={activeTab === 'dashboard' ? 'space-y-5' : 'hidden'}>
+        {/* KPI Summary Cards */}
+        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4 flex items-center justify-between">
+            <div>
+              <p className="text-xs text-slate-400 font-medium">
+                {generalSettings.kpiTotalPersonsLabel || 'Total Orang (Seluruh Gedung)'}
+              </p>
+              <p className="text-3xl font-bold text-white mt-1 tabular-nums">
+                {metrics.totalPersons}
+              </p>
+              <p className="text-[11px] text-cyan-400 mt-1">
+                {metrics.totalIgnored} objek non-{generalSettings.unitPersonLabel || 'orang'} diabaikan
+              </p>
+            </div>
+            <div className="w-12 h-12 rounded-2xl bg-cyan-500/15 text-cyan-400 flex items-center justify-center">
+              <Users className="w-6 h-6" />
+            </div>
+          </div>
+
+          <div className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4 flex items-center justify-between">
+            <div>
+              <p className="text-xs text-slate-400 font-medium">
+                {generalSettings.kpiBuildingOccupancyLabel || 'Okupansi Total Gedung'}
+              </p>
+              <p className="text-3xl font-bold text-white mt-1 tabular-nums">
+                {metrics.overallPercent}%
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                Kapasitas total: {metrics.totalCapacity} {generalSettings.unitPersonLabel || 'orang'} ({rooms.length}{' '}
+                {(generalSettings.roomItemLabel || 'Ruangan').toLowerCase()})
+              </p>
+            </div>
+            <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
+              <Activity className="w-6 h-6" />
+            </div>
+          </div>
+
+          <div className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4 flex items-center justify-between">
+            <div>
+              <p className="text-xs text-slate-400 font-medium">
+                {generalSettings.kpiActiveCamerasLabel || 'Kamera Ruangan Aktif'}
+              </p>
+              <p className="text-3xl font-bold text-white mt-1 tabular-nums">
+                {metrics.activeCameras}
+                <span className="text-base font-normal text-slate-500"> / {rooms.length}</span>
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                RTSP, Webcam, File, & Demo
+              </p>
+            </div>
+            <div className="w-12 h-12 rounded-2xl bg-violet-500/15 text-violet-400 flex items-center justify-center">
+              <Video className="w-6 h-6" />
+            </div>
+          </div>
+
+          <div
+            className={`border rounded-2xl p-4 flex items-center justify-between ${
+              metrics.alertRooms > 0
+                ? 'bg-rose-950/25 border-rose-500/40'
+                : 'bg-surface-900/90 border-slate-800'
+            }`}
+          >
+            <div>
+              <p className="text-xs text-slate-400 font-medium">
+                {generalSettings.kpiCapacityAlertsLabel || 'Peringatan Kapasitas'}
+              </p>
+              <p className="text-3xl font-bold text-white mt-1 tabular-nums">
+                {metrics.alertRooms}
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                {metrics.alertRooms > 0
+                  ? `${generalSettings.roomItemLabel || 'Ruangan'} penuh / melebihi kapasitas`
+                  : `Semua ${(generalSettings.roomItemLabel || 'Ruangan').toLowerCase()} dalam batas aman`}
+              </p>
+            </div>
+            <div
+              className={`w-12 h-12 rounded-2xl flex items-center justify-center ${
+                metrics.alertRooms > 0
+                  ? 'bg-rose-500/20 text-rose-400'
+                  : 'bg-slate-800 text-slate-400'
+              }`}
+            >
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+          </div>
+        </section>
+
+        {/* Dedicated Per-Room & Per-Floor Occupancy Summary */}
+        <RoomOccupancySummary
+          rooms={filteredRooms}
+          telemetryMap={telemetryMap}
+          history={history}
+          selectedRoomId={selectedChartRoomId}
+          generalSettings={generalSettings}
+          onSelectRoom={setSelectedChartRoomId}
+          onInspectRoom={(r) => setInspectedRoomId(r.id)}
+          onEditRoom={(r) => {
+            setEditingRoom(r);
+            setModalOpen(true);
+          }}
+          onReorderRooms={handleReorderRooms}
+        />
+
+        {/* Controls & Human Similarity Sensitivity Panel */}
+        <section className="bg-surface-900/85 border border-slate-800 rounded-2xl p-4 space-y-3.5">
+          {/* Row 1: Search, Floor Filter, Interval, Box toggles */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Cari ruangan..."
+                  className="pl-8 pr-3 py-1.5 rounded-xl bg-surface-950 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500 w-44 sm:w-52"
+                />
+              </div>
+
+              <div className="flex items-center gap-1 bg-surface-950 p-1 rounded-xl border border-slate-800">
+                {floors.map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setFloorFilter(f)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                      floorFilter === f
+                        ? 'bg-cyan-500/20 text-cyan-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {f === 'ALL' ? 'Semua Lantai' : f}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 text-xs">
+              <div className="flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-slate-400" />
+                <select
+                  value={detectionIntervalMs}
+                  onChange={(e) => setDetectionIntervalMs(Number(e.target.value))}
+                  className="px-2 py-1.5 rounded-xl bg-surface-950 border border-slate-700 text-xs text-slate-200 focus:outline-none focus:border-cyan-500"
+                >
+                  <option value={500}>Cepat (500ms)</option>
+                  <option value={800}>Seimbang Multi-Cam (800ms)</option>
+                  <option value={1200}>Hemat CPU 5+ Cam (1200ms)</option>
+                  <option value={2000}>Ultra Hemat 10+ Cam (2000ms)</option>
+                </select>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowBoxes((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition ${
+                  showBoxes
+                    ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
+                    : 'bg-surface-950 border-slate-700 text-slate-400'
+                }`}
+              >
+                {showBoxes ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                Bounding Box
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowBelowThreshold((v) => !v)}
+                title="Tampilkan kotak putus-putus kuning untuk objek mirip manusia di bawah ambang batas agar mudah menyetel sensitivitas"
+                className={`px-2.5 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition ${
+                  showBelowThreshold
+                    ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                    : 'bg-surface-950 border-slate-700 text-slate-400'
+                }`}
+              >
+                Preview di Bawah Ambang
+              </button>
+
+              <button
+                type="button"
+                onClick={handleResetDemo}
+                title="Kembalikan daftar ruangan default"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Row 2: Dedicated Human Similarity Sensitivity Control */}
+          <div className="pt-3 border-t border-slate-800/90 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-start sm:items-center gap-2.5">
+              <div className="p-2 rounded-xl bg-cyan-500/10 text-cyan-400 shrink-0">
+                <SlidersHorizontal className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-slate-100">
+                    Sensitivitas Kemiripan Manusia (Global)
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-surface-950 border border-slate-700 font-mono text-xs text-cyan-300 font-semibold">
+                    Ambang ≥{Math.round(minConfidence * 100)}%
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full border text-[11px] font-medium ${globalSensMeta.badgeClass}`}
+                  >
+                    {globalSensMeta.level}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  {globalSensMeta.description}{' '}
+                  <span className="text-slate-500">
+                    (Bisa juga diatur khusus per ruangan lewat ikon ⚙️ di tiap kartu)
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] text-amber-300/80 whitespace-nowrap">Sensitif 15%</span>
+                <input
+                  type="range"
+                  min={0.15}
+                  max={0.95}
+                  step={0.05}
+                  value={minConfidence}
+                  onChange={(e) => setMinConfidence(Number(e.target.value))}
+                  className="w-40 sm:w-44 accent-cyan-400"
+                />
+                <span className="text-[10px] text-violet-300/80 whitespace-nowrap">Ketat 95%</span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { label: 'Sensitif (30%)', val: 0.3 },
+                  { label: 'Seimbang (50%)', val: 0.5 },
+                  { label: 'Ketat (70%)', val: 0.7 },
+                  { label: 'Sangat Ketat (85%)', val: 0.85 },
+                ].map((preset) => (
+                  <button
+                    key={preset.val}
+                    type="button"
+                    onClick={() => setMinConfidence(preset.val)}
+                    className={`px-2 py-1 rounded-lg text-[11px] border transition ${
+                      Math.abs(minConfidence - preset.val) < 0.01
+                        ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-200 font-medium'
+                        : 'bg-surface-950 border-slate-700/80 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Row 3: Anti-Fluctuation Temporal Stabilization & AI Model Accuracy */}
+          <div className="pt-3 border-t border-slate-800/90 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-start sm:items-center gap-2.5">
+              <div className="p-2 rounded-xl bg-emerald-500/10 text-emerald-400 shrink-0">
+                <Activity className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-slate-100">
+                    Stabilisasi Anti-Fluktuasi (RTSP / CCTV)
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-medium text-emerald-300">
+                    {STABILIZATION_PROFILES[stabilizationLevel].shortLabel}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  {STABILIZATION_PROFILES[stabilizationLevel].description}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-1 bg-surface-950 p-1 rounded-xl border border-slate-800">
+                {(['off', 'light', 'balanced', 'strong'] as StabilizationLevel[]).map((lvl) => (
+                  <button
+                    key={lvl}
+                    type="button"
+                    onClick={() => setStabilizationLevel(lvl)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition ${
+                      stabilizationLevel === lvl
+                        ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/35'
+                        : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    }`}
+                  >
+                    {STABILIZATION_PROFILES[lvl].shortLabel}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <Cpu className="w-3.5 h-3.5 text-slate-400" />
+                  <select
+                    value={modelBase}
+                    onChange={(e) => setModelBase(e.target.value as DetectorModelBase)}
+                    title="Pilih model AI untuk ruangan okupansi umum"
+                    className="px-2.5 py-1.5 rounded-xl bg-surface-950 border border-slate-700 text-xs text-slate-200 focus:outline-none focus:border-cyan-500"
+                  >
+                    <option value="mobilenet_v2">Model Umum: Akurat (MobileNetV2)</option>
+                    <option value="lite_mobilenet_v2">Model Umum: Ringan (Lite · Cepat)</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
+                  <select
+                    value={restrictedModelBase}
+                    onChange={(e) => setRestrictedModelBase(e.target.value as DetectorModelBase)}
+                    title="Pilih akurasi model AI khusus untuk kamera Restricted Area"
+                    className="px-2.5 py-1.5 rounded-xl bg-surface-950 border border-rose-500/40 text-xs text-rose-200 focus:outline-none focus:border-rose-400"
+                  >
+                    <option value="mobilenet_v2">Restricted: Akurat (MobileNetV2)</option>
+                    <option value="lite_mobilenet_v2">Restricted: Ringan (Lite · Cepat)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Live Camera Grid per Room (with Drag & Drop + Configurable Window Count) */}
+        <section className="space-y-3">
+          <div className="bg-surface-900/80 border border-slate-800 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                <span>
+                  {generalSettings.cameraGridTitle || 'Kamera Ruangan'} ({filteredRooms.length})
+                </span>
+                <span className="text-xs font-normal text-cyan-400">
+                  · {openLiveCount} Live View terbuka
+                </span>
+              </h2>
+              <p className="text-[11px] text-slate-400 flex items-center gap-1 mt-0.5">
+                <GripVertical className="w-3 h-3 text-slate-500" />
+                Seret kartu untuk mengubah urutan jendela · Klik tombol <strong className="text-slate-300">Zona</strong> untuk membatasi area deteksi (ROI)
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {/* Window Count Preset Selector */}
+              <div className="flex items-center gap-1.5 bg-surface-950 p-1 rounded-xl border border-slate-800">
+                <span className="text-[11px] text-slate-400 pl-2 pr-1 flex items-center gap-1">
+                  <LayoutGrid className="w-3.5 h-3.5 text-cyan-400" />
+                  Jendela:
+                </span>
+                {[
+                  { val: 1, label: '1' },
+                  { val: 2, label: '2' },
+                  { val: 4, label: '4 (2×2)' },
+                  { val: 6, label: '6 (3×2)' },
+                  { val: 9, label: '9 (3×3)' },
+                  { val: 12, label: '12' },
+                  { val: 0, label: 'Semua' },
+                ].map((opt) => (
+                  <button
+                    key={opt.val}
+                    type="button"
+                    onClick={() => handleSelectWindowPreset(opt.val)}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-medium transition ${
+                      windowCount === opt.val
+                        ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/40'
+                        : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Column Count Fine-Tune */}
+              <div className="flex items-center gap-1 bg-surface-950 p-1 rounded-xl border border-slate-800 text-[11px]">
+                <span className="text-slate-500 pl-1.5 pr-1">Kolom:</span>
+                {([1, 2, 3, 4] as const).map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => setGridCols(c)}
+                    className={`w-6 h-6 rounded-lg font-mono font-semibold transition ${
+                      gridCols === c
+                        ? 'bg-slate-700 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {c}
+                  </button>
+                ))}
+              </div>
+
+              {/* Pagination Controls when windowCount < total filtered rooms */}
+              {totalCameraPages > 1 && (
+                <div className="flex items-center gap-1 bg-surface-950 p-1 rounded-xl border border-slate-800 text-xs">
+                  <button
+                    type="button"
+                    disabled={safeCameraPage <= 1}
+                    onClick={() => setCameraPage((p) => Math.max(1, p - 1))}
+                    className="p-1 rounded-lg text-slate-300 hover:bg-slate-800 disabled:opacity-35"
+                    title="Halaman sebelumnya"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <span className="px-1.5 font-mono text-[11px] text-slate-300">
+                    {safeCameraPage} / {totalCameraPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeCameraPage >= totalCameraPages}
+                    onClick={() => setCameraPage((p) => Math.min(totalCameraPages, p + 1))}
+                    className="p-1 rounded-lg text-slate-300 hover:bg-slate-800 disabled:opacity-35"
+                    title="Halaman berikutnya"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
+              {/* Open / Close All Visible Live Views */}
+              {openLiveCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setOpenLiveViewIds({})}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5"
+                >
+                  <EyeOff className="w-3.5 h-3.5" />
+                  Tutup Semua
+                </button>
+              )}
+              {openLiveCount < visibleRoomIdSet.size && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: Record<string, boolean> = { ...openLiveViewIds };
+                    visibleRoomIdSet.forEach((id) => {
+                      next[id] = true;
+                    });
+                    setOpenLiveViewIds(next);
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-surface-950 hover:bg-slate-800 border border-slate-700 text-xs text-slate-300 flex items-center gap-1.5"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Buka Live ({visibleRoomIdSet.size})
+                </button>
+              )}
+            </div>
+          </div>
+
+          {filteredRooms.length === 0 ? (
+            <div className="bg-surface-900/80 border border-dashed border-slate-700 rounded-2xl p-10 text-center">
+              <p className="text-sm text-slate-300 mb-3">
+                Tidak ada ruangan yang cocok dengan filter saat ini.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingRoom(null);
+                  setModalOpen(true);
+                }}
+                className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold"
+              >
+                + Tambah Ruangan
+              </button>
+            </div>
+          ) : (
+            <div className={`grid ${gridColsClass} gap-4`}>
+              {/* Render ALL rooms so background AI detection & Restricted Area alerts keep running across pages/filters, while hiding off-page/filtered tiles cleanly via CSS */}
+              {rooms.map((room) => {
+                const isVisible = visibleRoomIdSet.has(room.id);
+                return (
+                  <div
+                    key={room.id}
+                    id={`room-card-${room.id}`}
+                    className={isVisible ? '' : 'hidden'}
+                  >
+                    <CameraFeedCard
+                      room={room}
+                      telemetry={telemetryMap[room.id]}
+                      minConfidence={minConfidence}
+                      detectionIntervalMs={detectionIntervalMs}
+                      stabilizationLevel={stabilizationLevel}
+                      modelBase={modelBase}
+                      restrictedModelBase={restrictedModelBase}
+                      showBoxes={showBoxes}
+                      showBelowThreshold={showBelowThreshold}
+                      liveViewOpen={Boolean(openLiveViewIds[room.id])}
+                      compactHeader={visibleRoomIdSet.size > 3}
+                      generalSettings={generalSettings}
+                      modelReady={detectorStatus.state === 'ready'}
+                      isDragging={draggedRoomId === room.id}
+                      isDropTarget={dropTargetRoomId === room.id && draggedRoomId !== room.id}
+                      onDragStartCard={handleDragStartCard}
+                      onDragOverCard={handleDragOverCard}
+                      onDropCard={handleDropCard}
+                      onDragEndCard={handleDragEndCard}
+                      onUpdateZone={handleUpdateZone}
+                      onToggleMotion={handleToggleMotion}
+                      onTelemetry={handleTelemetry}
+                      onIntrusionAlert={handleIntrusionAlert}
+                      onToggleLiveView={handleToggleLiveView}
+                      onQuickSourceChange={handleQuickSourceChange}
+                      onToggleEnabled={handleToggleEnabled}
+                      onEdit={handleEditRoomClick}
+                      onDelete={handleDeleteRoom}
+                      onInspect={handleInspectRoomClick}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Analytics Charts (Building + Per Room) */}
+        <OccupancyChart
+          history={history}
+          rooms={rooms}
+          telemetryMap={telemetryMap}
+          selectedRoomId={selectedChartRoomId}
+          generalSettings={generalSettings}
+          onSelectRoom={setSelectedChartRoomId}
+        />
+
+        {/* Live Activity & Alert Log */}
+        <section className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="text-sm font-semibold text-slate-100">
+              {generalSettings.activityLogTitle || 'Log Aktivitas & Peringatan Okupansi'}
+            </h3>
+            <span className="text-xs text-slate-500">{events.length} catatan terbaru</span>
+          </div>
+
+          {events.length === 0 ? (
+            <p className="text-xs text-slate-500 py-4 text-center">
+              Menunggu aktivitas kamera & deteksi orang...
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-800/70 max-h-52 overflow-y-auto pr-1">
+              {events.map((ev) => (
+                <div key={ev.id} className="py-2 flex items-start justify-between gap-3 text-xs">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <span
+                      className={`mt-1 w-2 h-2 rounded-full shrink-0 ${
+                        ev.type === 'alert'
+                          ? 'bg-rose-500'
+                          : ev.type === 'system'
+                          ? 'bg-cyan-400'
+                          : ev.type === 'camera'
+                          ? 'bg-violet-400'
+                          : 'bg-emerald-400'
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <span className="font-semibold text-slate-200 mr-2">{ev.roomName}</span>
+                      <span className="text-slate-400">{ev.message}</span>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-500 shrink-0">
+                    {new Date(ev.timestamp).toLocaleTimeString('id-ID')}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+        </div>
+      </main>
+
+      {/* Persistent Floating Alert Pop-ups (stay pinned on dashboard until Open View is clicked) */}
+      {pendingPopupList.length > 0 && (
+        <div className="fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm space-y-2.5 max-h-[75vh] overflow-y-auto pr-0.5">
+          {pendingPopupList.map((popup) => {
+            const isMotionPopup = popup.kind === 'motion';
+            const liveCountNow = telemetryMap[popup.roomId]?.personCount ?? 0;
+            const liveMotionNow = Boolean(telemetryMap[popup.roomId]?.motionDetected);
+            return (
+              <div
+                key={popup.roomId}
+                className={`bg-surface-900/95 backdrop-blur-md border-2 rounded-2xl shadow-2xl overflow-hidden ${
+                  isMotionPopup
+                    ? 'border-orange-500 shadow-orange-950/70'
+                    : 'border-rose-500 shadow-rose-950/70'
+                }`}
+              >
+                <div
+                  className={`px-3.5 py-2.5 flex items-center justify-between gap-2 ${
+                    isMotionPopup ? 'bg-orange-600/95' : 'bg-rose-600/95'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 text-white">
+                    {isMotionPopup ? (
+                      <Activity className="w-4 h-4 animate-pulse shrink-0" />
+                    ) : (
+                      <ShieldAlert className="w-4 h-4 animate-pulse shrink-0" />
+                    )}
+                    <span className="text-xs font-bold tracking-wide uppercase">
+                      {isMotionPopup
+                        ? 'Peringatan Deteksi Gerakan'
+                        : generalSettings.restrictedAlertTitle || 'Peringatan Restricted Area'}
+                    </span>
+                  </div>
+                  <span
+                    className={`text-[10px] font-mono px-2 py-0.5 rounded-full ${
+                      isMotionPopup
+                        ? 'bg-orange-950/60 text-orange-100'
+                        : 'bg-rose-950/60 text-rose-100'
+                    }`}
+                  >
+                    {new Date(popup.timestamp).toLocaleTimeString('id-ID')}
+                  </span>
+                </div>
+
+                <div className="p-3.5 space-y-2.5">
+                  <div className="flex items-start gap-3">
+                    {popup.snapshotDataUrl && (
+                      <img
+                        src={popup.snapshotDataUrl}
+                        alt={`Peringatan ${popup.roomName}`}
+                        className={`w-24 aspect-video rounded-lg object-cover border bg-black shrink-0 ${
+                          isMotionPopup ? 'border-orange-500/40' : 'border-rose-500/40'
+                        }`}
+                      />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-bold text-white truncate">{popup.roomName}</p>
+                      <p className="text-[11px] text-slate-400">{popup.floor}</p>
+                      {isMotionPopup ? (
+                        <>
+                          <p className="text-xs text-orange-200 mt-1 font-medium">
+                            Pergerakan objek terdeteksi ({popup.motionPercent ?? 0}% area)
+                          </p>
+                          <p className="text-[10px] mt-0.5 text-slate-400">
+                            {liveMotionNow
+                              ? '● Pergerakan masih berlangsung'
+                              : '○ Pergerakan sempat terdeteksi — belum ditinjau'}
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <p className="text-xs text-rose-200 mt-1 font-medium">
+                            Terdeteksi {popup.personCount} orang
+                            {popup.maxConfidence > 0
+                              ? ` (${Math.round(popup.maxConfidence * 100)}%)`
+                              : ''}
+                          </p>
+                          <p className="text-[10px] mt-0.5 text-slate-400">
+                            {liveCountNow > 0
+                              ? `● Masih terlihat di kamera (${liveCountNow} org)`
+                              : '○ Orang sempat melintas — belum ditinjau'}
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleOpenRoomLiveView(popup.roomId)}
+                    className={`w-full py-2 px-3 rounded-xl text-white text-xs font-bold flex items-center justify-center gap-1.5 transition shadow-md ${
+                      isMotionPopup
+                        ? 'bg-orange-500 hover:bg-orange-400 shadow-orange-950/50'
+                        : 'bg-rose-500 hover:bg-rose-400 shadow-rose-950/50'
+                    }`}
+                  >
+                    <Eye className="w-4 h-4" />
+                    Open View ({popup.roomName})
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Add/Edit Room Modal */}
+      <RoomModal
+        isOpen={modalOpen}
+        initialRoom={editingRoom}
+        globalThreshold={minConfidence}
+        restrictedDefaultModel={restrictedModelBase}
+        rtspHealth={rtspHealth}
+        onClose={() => setModalOpen(false)}
+        onSave={handleSaveRoom}
+      />
+
+      {/* Room Detail / Spotlight Modal */}
+      <SpotlightModal
+        room={inspectedRoom}
+        telemetry={inspectedRoom ? telemetryMap[inspectedRoom.id] : undefined}
+        globalThreshold={minConfidence}
+        onClose={() => setInspectedRoomId(null)}
+        onEdit={(r) => {
+          setEditingRoom(r);
+          setModalOpen(true);
+        }}
+      />
+    </div>
+  );
+}
