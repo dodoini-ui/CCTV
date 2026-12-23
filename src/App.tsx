@@ -26,7 +26,6 @@ import {
   Settings,
   Sun,
   Moon,
-  Zap,
   MonitorDown,
   Maximize,
   Minimize2,
@@ -59,7 +58,6 @@ import {
   DEFAULT_ALERT_REPORT_SETTINGS,
   DEFAULT_GENERAL_SETTINGS,
   GENERAL_SETTINGS_STORAGE_KEY,
-  hexToRgbTriplet,
   loadSavedAlertReportSettings,
   loadSavedGeneralSettings,
 } from './data/defaultSettings';
@@ -113,11 +111,13 @@ const THEME_STORAGE_KEY = 'roomsight_theme_v1';
 function loadSavedTheme(): AppTheme {
   try {
     const raw = localStorage.getItem(THEME_STORAGE_KEY);
-    if (raw === 'light' || raw === 'dark' || raw === 'cyberpunk') return raw;
+    if (raw === 'atmosphere' || raw === 'atmosphere-dark') return raw;
+    if (raw === 'light') return 'atmosphere';
+    if (raw === 'dark' || raw === 'cyberpunk') return 'atmosphere-dark';
   } catch {
     // ignore
   }
-  return 'dark';
+  return 'atmosphere-dark';
 }
 
 function HeaderIconTip({ label, children }: { label: string; children: ReactNode }) {
@@ -400,7 +400,11 @@ export default function App() {
           }
         }
         if (cfg.generalSettings && typeof cfg.generalSettings === 'object') {
-          setGeneralSettings({ ...DEFAULT_GENERAL_SETTINGS, ...cfg.generalSettings });
+          const nextGs = { ...DEFAULT_GENERAL_SETTINGS, ...cfg.generalSettings };
+          if (nextGs.navSettingsLabel === 'General Setting') {
+            nextGs.navSettingsLabel = 'Setting';
+          }
+          setGeneralSettings(nextGs);
         }
         if (cfg.alertReportSettings && typeof cfg.alertReportSettings === 'object') {
           setAlertReportSettings({ ...DEFAULT_ALERT_REPORT_SETTINGS, ...cfg.alertReportSettings });
@@ -429,8 +433,12 @@ export default function App() {
       // 2. Per-Profile Layout Preferences (theme, grid, windowCount, drag-and-drop roomOrder, summary view/sort)
       if (prefsRes.ok && prefsRes.prefs) {
         const p = prefsRes.prefs;
-        if (p.theme === 'light' || p.theme === 'dark' || p.theme === 'cyberpunk') {
+        if (p.theme === 'atmosphere' || p.theme === 'atmosphere-dark') {
           setTheme(p.theme);
+        } else if ((p.theme as string) === 'light') {
+          setTheme('atmosphere');
+        } else if ((p.theme as string) === 'dark' || (p.theme as string) === 'cyberpunk') {
+          setTheme('atmosphere-dark');
         }
         if ([0, 1, 2, 4, 6, 9, 12].includes(p.windowCount)) {
           setWindowCount(p.windowCount);
@@ -507,7 +515,11 @@ export default function App() {
         if (typeof s.detectionIntervalMs === 'number') setDetectionIntervalMs(s.detectionIntervalMs);
       }
       if (cfg.generalSettings) {
-        setGeneralSettings({ ...DEFAULT_GENERAL_SETTINGS, ...cfg.generalSettings });
+        const nextGs = { ...DEFAULT_GENERAL_SETTINGS, ...cfg.generalSettings };
+        if (nextGs.navSettingsLabel === 'General Setting') {
+          nextGs.navSettingsLabel = 'Setting';
+        }
+        setGeneralSettings(nextGs);
       }
       if (cfg.alertReportSettings) {
         setAlertReportSettings({ ...DEFAULT_ALERT_REPORT_SETTINGS, ...cfg.alertReportSettings });
@@ -673,41 +685,14 @@ export default function App() {
     }
   }, [rooms]);
 
-  // Sync theme attribute & Cyberpunk neon CSS variables on <html>
+  // Sync theme attribute on <html>
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.theme = theme;
-    root.dataset.cyberBg =
-      theme === 'cyberpunk' && generalSettings.cyberBgImageDataUrl ? 'on' : 'off';
-    root.dataset.cyberScanlines = generalSettings.cyberScanlines ? 'on' : 'off';
-
-    const intensity = Math.max(0, Math.min(2, Number(generalSettings.cyberNeonIntensity) || 0));
-    root.style.setProperty('--cp-yellow', generalSettings.cyberPrimaryNeon || '#f3e600');
-    root.style.setProperty(
-      '--cp-yellow-rgb',
-      hexToRgbTriplet(generalSettings.cyberPrimaryNeon || '#f3e600', '243 230 0')
-    );
-    root.style.setProperty('--cp-cyan', generalSettings.cyberSecondaryNeon || '#04daf6');
-    root.style.setProperty(
-      '--cp-cyan-rgb',
-      hexToRgbTriplet(generalSettings.cyberSecondaryNeon || '#04daf6', '4 218 246')
-    );
-    root.style.setProperty('--cp-red', generalSettings.cyberAlertNeon || '#ff003c');
-    root.style.setProperty(
-      '--cp-red-rgb',
-      hexToRgbTriplet(generalSettings.cyberAlertNeon || '#ff003c', '255 0 60')
-    );
-    root.style.setProperty('--cp-intensity', String(intensity));
-    root.style.setProperty('--cp-glow-sm', `${Math.round(10 * intensity)}px`);
-    root.style.setProperty('--cp-glow-md', `${Math.round(18 * intensity)}px`);
-    root.style.setProperty('--cp-glow-lg', `${Math.round(28 * intensity)}px`);
 
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
-      metaTheme.setAttribute(
-        'content',
-        theme === 'light' ? '#ffffff' : theme === 'cyberpunk' ? '#050608' : '#090d16'
-      );
+      metaTheme.setAttribute('content', theme === 'atmosphere' ? '#dfe5ec' : '#1e222a');
     }
 
     try {
@@ -715,15 +700,7 @@ export default function App() {
     } catch {
       // ignore
     }
-  }, [
-    theme,
-    generalSettings.cyberPrimaryNeon,
-    generalSettings.cyberSecondaryNeon,
-    generalSettings.cyberAlertNeon,
-    generalSettings.cyberNeonIntensity,
-    generalSettings.cyberBgImageDataUrl,
-    generalSettings.cyberScanlines,
-  ]);
+  }, [theme]);
 
   // Listen for browser PWA install prompt
   useEffect(() => {
@@ -1249,6 +1226,25 @@ export default function App() {
     []
   );
 
+  const handleToggleRestricted = useCallback((roomId: string) => {
+    setRooms((prev) =>
+      prev.map((r) => {
+        if (r.id !== roomId) return r;
+        const nextRestricted = !r.isRestrictedArea;
+        return {
+          ...r,
+          isRestrictedArea: nextRestricted,
+          motionDetectionEnabled: nextRestricted
+            ? r.motionDetectionEnabled ?? true
+            : r.motionDetectionEnabled,
+          motionSensitivity: r.motionSensitivity ?? 0.5,
+          alertCooldownSec: r.alertCooldownSec ?? 15,
+          alertSoundEnabled: r.alertSoundEnabled ?? true,
+        };
+      })
+    );
+  }, []);
+
   const handleToggleMotion = useCallback((roomId: string) => {
     setRooms((prev) =>
       prev.map((r) =>
@@ -1586,8 +1582,12 @@ export default function App() {
       if (data.alertReportSettings && typeof data.alertReportSettings === 'object') {
         setAlertReportSettings((prev) => ({ ...prev, ...data.alertReportSettings }));
       }
-      if (data.theme === 'light' || data.theme === 'dark' || data.theme === 'cyberpunk') {
+      if (data.theme === 'atmosphere' || data.theme === 'atmosphere-dark') {
         setTheme(data.theme);
+      } else if (data.theme === 'light') {
+        setTheme('atmosphere');
+      } else if (data.theme === 'dark' || data.theme === 'cyberpunk') {
+        setTheme('atmosphere-dark');
       }
       if (data.detection && typeof data.detection === 'object') {
         const d = data.detection;
@@ -1698,322 +1698,293 @@ export default function App() {
 
   if (!currentUser) {
     return (
-      <>
-        {theme === 'cyberpunk' && generalSettings.cyberBgImageDataUrl && (
-          <div
-            aria-hidden="true"
-            className="fixed inset-0 z-0 pointer-events-none bg-cover bg-center"
-            style={{
-              backgroundImage: `url(${generalSettings.cyberBgImageDataUrl})`,
-              opacity: generalSettings.cyberBgOpacity,
-              filter:
-                generalSettings.cyberBgBlur > 0
-                  ? `blur(${generalSettings.cyberBgBlur}px)`
-                  : undefined,
-            }}
-          />
-        )}
-        <LoginView
-          generalSettings={generalSettings}
-          onLoginSuccess={(user) => {
-            setCurrentUser(user);
-            setActiveTab('dashboard');
-          }}
-        />
-      </>
+      <LoginView
+        generalSettings={generalSettings}
+        onLoginSuccess={(user) => {
+          setCurrentUser(user);
+          setActiveTab('dashboard');
+        }}
+      />
     );
   }
 
   const canManageRooms = currentUser.role === 'admin' || currentUser.role === 'operator';
   const canOpenSettings = currentUser.role === 'admin';
 
-  return (
-    <div className="min-h-screen bg-surface-950 text-slate-100 flex flex-col relative">
-      {/* Optional User-Uploaded Custom Cyberpunk Background Layer */}
-      {theme === 'cyberpunk' && generalSettings.cyberBgImageDataUrl && (
+  const themeOptions: { id: AppTheme; label: string; icon: ReactNode; activeCls: string }[] = [
+    { id: 'atmosphere', label: 'Tema: UI Light (Atmosphere Clay)', icon: <Sun className="w-3.5 h-3.5" />, activeCls: 'bg-orange-500/25 text-orange-400' },
+    { id: 'atmosphere-dark', label: 'Tema: UI Dark (Atmosphere Graphite)', icon: <Moon className="w-3.5 h-3.5" />, activeCls: 'bg-orange-500/25 text-orange-300' },
+  ];
+
+  const activePageTitle =
+    activeTab === 'dashboard'
+      ? generalSettings.navDashboardLabel || 'Dashboard'
+      : activeTab === 'liveview'
+      ? generalSettings.navLiveViewLabel || 'Live View'
+      : activeTab === 'alerts'
+      ? generalSettings.navAlertsLabel || 'Peringatan'
+      : activeTab === 'users'
+      ? currentUser.role === 'admin'
+        ? 'Manajemen User'
+        : 'Akun Saya'
+      : generalSettings.navSettingsLabel === 'General Setting'
+      ? 'Setting'
+      : generalSettings.navSettingsLabel || 'Setting';
+
+  const renderHeaderUtilityControls = () => (
+    <>
+      {/* 2-Theme Switcher (Icon-Only + Hover Tooltips: UI Light & UI Dark Atmosphere) */}
+      <div className="flex items-center gap-0.5 bg-surface-900 p-1 rounded-xl border border-slate-800">
+        {themeOptions.map((t) => (
+          <HeaderIconTip key={t.id} label={t.label}>
+            <button
+              type="button"
+              aria-label={t.label}
+              onClick={() => setTheme(t.id)}
+              className={`p-1.5 rounded-lg transition ${
+                theme === t.id
+                  ? t.activeCls
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
+              }`}
+            >
+              {t.icon}
+            </button>
+          </HeaderIconTip>
+        ))}
+      </div>
+
+      {/* Global Alarm Mute Quick Toggle */}
+      <HeaderIconTip
+        label={
+          globalAlarmMuted
+            ? 'Alarm Suara Dibungkam (klik untuk aktifkan)'
+            : 'Alarm Suara Aktif (klik untuk bungkam)'
+        }
+      >
+        <button
+          type="button"
+          aria-label="Toggle alarm suara"
+          onClick={() =>
+            setGlobalAlarmMuted((m) => {
+              if (!m) stopRestrictedAreaAlarm();
+              return !m;
+            })
+          }
+          className={`p-2 rounded-xl border transition ${
+            globalAlarmMuted
+              ? 'bg-slate-800 border-slate-700 text-slate-400'
+              : 'bg-surface-900 border-slate-700 text-rose-400 hover:border-rose-500/50'
+          }`}
+        >
+          {globalAlarmMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+        </button>
+      </HeaderIconTip>
+
+      {/* AI Engine Status */}
+      <HeaderIconTip
+        label={
+          detectorStatus.state === 'ready'
+            ? `AI ${detectorStatus.modelBase === 'mobilenet_v2' ? 'Akurat (MobileNetV2)' : 'Ringan (Lite)'} · ${detectorStatus.backend.toUpperCase()} Siap`
+            : detectorStatus.state === 'error'
+            ? `AI Error: ${detectorStatus.error || 'Gagal memuat model'}`
+            : 'Memuat Model AI TensorFlow.js...'
+        }
+      >
         <div
-          aria-hidden="true"
-          className="fixed inset-0 z-0 pointer-events-none bg-cover bg-center transition-all duration-300"
-          style={{
-            backgroundImage: `url(${generalSettings.cyberBgImageDataUrl})`,
-            opacity: generalSettings.cyberBgOpacity,
-            filter:
-              generalSettings.cyberBgBlur > 0
-                ? `blur(${generalSettings.cyberBgBlur}px)`
-                : undefined,
-          }}
-        />
+          aria-label="Status AI Engine"
+          className={`relative p-2 rounded-xl border cursor-default transition ${
+            detectorStatus.state === 'ready'
+              ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-400'
+              : detectorStatus.state === 'error'
+              ? 'bg-rose-500/10 border-rose-500/35 text-rose-400'
+              : 'bg-amber-500/10 border-amber-500/35 text-amber-400'
+          }`}
+        >
+          <Cpu className="w-4 h-4" />
+          <span
+            className={`absolute top-1 right-1 w-1.5 h-1.5 rounded-full ${
+              detectorStatus.state === 'ready'
+                ? 'bg-emerald-400'
+                : detectorStatus.state === 'error'
+                ? 'bg-rose-500'
+                : 'bg-amber-400 animate-pulse'
+            }`}
+          />
+        </div>
+      </HeaderIconTip>
+
+      {/* RTSP Bridge Status */}
+      <HeaderIconTip
+        label={
+          rtspHealth.ok && rtspHealth.ffmpegAvailable
+            ? `RTSP Bridge Siap (${rtspHealth.ffmpegSource} · ${rtspHealth.activeStreams} stream aktif)`
+            : 'RTSP Bridge Offline — jalankan npm.cmd run dev'
+        }
+      >
+        <div
+          aria-label="Status RTSP Bridge"
+          className={`relative p-2 rounded-xl border cursor-default transition ${
+            rtspHealth.ok && rtspHealth.ffmpegAvailable
+              ? 'bg-violet-500/10 border-violet-500/35 text-violet-400'
+              : 'bg-slate-800/80 border-slate-700 text-slate-400'
+          }`}
+        >
+          <Radio className="w-4 h-4" />
+          <span
+            className={`absolute top-1 right-1 w-1.5 h-1.5 rounded-full ${
+              rtspHealth.ok && rtspHealth.ffmpegAvailable ? 'bg-emerald-400' : 'bg-slate-500'
+            }`}
+          />
+        </div>
+      </HeaderIconTip>
+
+      {/* PWA Install App Icon Button */}
+      {installPromptEvent && !isPwaInstalled && (
+        <HeaderIconTip label="Install sebagai Aplikasi Desktop / HP (PWA)">
+          <button
+            type="button"
+            aria-label="Install Aplikasi PWA"
+            onClick={handleInstallPwa}
+            className="p-2 rounded-xl border bg-cyan-500/15 border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/25 transition"
+          >
+            <MonitorDown className="w-4 h-4" />
+          </button>
+        </HeaderIconTip>
       )}
 
-      {/* Top Navbar */}
-      <header className="sticky top-0 z-30 bg-surface-950/90 backdrop-blur-md border-b border-slate-800/80">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <BrandLogo settings={generalSettings} size="md" />
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-base sm:text-lg font-bold tracking-tight text-white">
-                  {generalSettings.appTitle || DEFAULT_GENERAL_SETTINGS.appTitle}
-                </h1>
-                {generalSettings.headerBadgeText.trim() && (
-                  <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-[11px] font-medium text-cyan-300">
-                    <ShieldCheck className="w-3 h-3" />
-                    {generalSettings.headerBadgeText}
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-slate-400">{generalSettings.appSubtitle}</p>
-            </div>
-          </div>
+      <button
+        type="button"
+        onClick={handleExportCsv}
+        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition"
+      >
+        <Download className="w-3.5 h-3.5" />
+        Export CSV
+      </button>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Primary Navigation: Dashboard vs Live View vs Peringatan vs User vs General Setting */}
-            <div className="flex items-center bg-surface-900 p-1 rounded-xl border border-slate-800 mr-1">
-              <button
-                type="button"
-                onClick={() => setActiveTab('dashboard')}
-                className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
-                  activeTab === 'dashboard'
-                    ? 'bg-cyan-500/20 text-cyan-200'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <LayoutDashboard className="w-3.5 h-3.5" />
-                {generalSettings.navDashboardLabel || 'Dashboard'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('liveview')}
-                className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
-                  activeTab === 'liveview'
-                    ? 'bg-cyan-500/20 text-cyan-200'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Video className="w-3.5 h-3.5" />
-                {generalSettings.navLiveViewLabel || 'Live View'}
-                {openLiveCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none bg-cyan-500/25 text-cyan-200">
-                    {openLiveCount}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('alerts')}
-                className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
-                  activeTab === 'alerts'
-                    ? 'bg-rose-500/25 text-rose-200'
-                    : activeIntrusionRooms.length > 0
-                    ? 'text-rose-300 hover:bg-rose-500/15'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <ShieldAlert className="w-3.5 h-3.5" />
-                {generalSettings.navAlertsLabel || 'Peringatan'}
-                {(unreadAlertsCount > 0 || activeIntrusionRooms.length > 0) && (
-                  <span
-                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none ${
-                      activeIntrusionRooms.length > 0
-                        ? 'bg-rose-500 text-white animate-pulse'
-                        : 'bg-rose-500/30 text-rose-200'
-                    }`}
-                  >
-                    {unreadAlertsCount || activeIntrusionRooms.length}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('users')}
-                className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
-                  activeTab === 'users'
-                    ? 'bg-cyan-500/20 text-cyan-200'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Users className="w-3.5 h-3.5" />
-                {currentUser.role === 'admin' ? 'User' : 'Akun'}
-              </button>
-              {canOpenSettings && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('settings')}
-                  className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
-                    activeTab === 'settings'
-                      ? 'bg-slate-700/80 text-white'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Settings className="w-3.5 h-3.5" />
-                  {generalSettings.navSettingsLabel || 'General Setting'}
-                </button>
-              )}
-            </div>
+      {canManageRooms && (
+        <button
+          type="button"
+          onClick={() => {
+            setEditingRoom(null);
+            setModalOpen(true);
+          }}
+          className="px-3.5 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition shadow-md shadow-cyan-950/40"
+        >
+          <Plus className="w-4 h-4" />
+          {generalSettings.addRoomButtonLabel || 'Tambah Ruangan'}
+        </button>
+      )}
+    </>
+  );
 
-            {/* Theme Switcher (Icon-Only: Terang, Gelap, Cyberpunk — tooltip shown on hover) */}
-            <div className="flex items-center gap-0.5 bg-surface-900 p-1 rounded-xl border border-slate-800">
-              {(
-                [
-                  { id: 'light', label: 'Tema: Mode Terang', icon: <Sun className="w-3.5 h-3.5" />, activeCls: 'bg-amber-500/20 text-amber-400' },
-                  { id: 'dark', label: 'Tema: Mode Gelap', icon: <Moon className="w-3.5 h-3.5" />, activeCls: 'bg-cyan-500/20 text-cyan-300' },
-                  { id: 'cyberpunk', label: 'Tema: Cyberpunk 2077 HUD', icon: <Zap className="w-3.5 h-3.5" />, activeCls: 'bg-yellow-400/25 text-yellow-300' },
-                ] as { id: AppTheme; label: string; icon: ReactNode; activeCls: string }[]
-              ).map((t) => (
-                <HeaderIconTip key={t.id} label={t.label}>
-                  <button
-                    type="button"
-                    aria-label={t.label}
-                    onClick={() => setTheme(t.id)}
-                    className={`p-1.5 rounded-lg transition ${
-                      theme === t.id
-                        ? t.activeCls
-                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
-                    }`}
-                  >
-                    {t.icon}
-                  </button>
-                </HeaderIconTip>
-              ))}
-            </div>
+  return (
+    <div className="min-h-screen bg-surface-950 text-slate-100 flex flex-col relative">
+      <div className="am-shell relative z-10">
+        {/* 88px Tactile Left Keypad Rail (UI Light & UI Dark Atmosphere) */}
+        <aside className="am-keypad" aria-label="Navigasi Utama">
+          <button
+            type="button"
+            onClick={() => setActiveTab('dashboard')}
+            title={generalSettings.appTitle || DEFAULT_GENERAL_SETTINGS.appTitle}
+            className="am-navkey am-navkey--accent am-keypad-logo"
+          >
+            <BrandLogo settings={generalSettings} size="sm" />
+          </button>
 
-            {/* Global Alarm Mute Quick Toggle (Icon-Only + Hover Tooltip) */}
-            <HeaderIconTip
-              label={
-                globalAlarmMuted
-                  ? 'Alarm Suara Dibungkam (klik untuk aktifkan)'
-                  : 'Alarm Suara Aktif (klik untuk bungkam)'
-              }
+          <nav className="am-keypad-nav">
+            <button
+              type="button"
+              onClick={() => setActiveTab('dashboard')}
+              className={`am-navkey ${activeTab === 'dashboard' ? 'is-on' : ''}`}
             >
-              <button
-                type="button"
-                aria-label="Toggle alarm suara"
-                onClick={() => setGlobalAlarmMuted((m) => !m)}
-                className={`p-2 rounded-xl border transition ${
-                  globalAlarmMuted
-                    ? 'bg-slate-800 border-slate-700 text-slate-400'
-                    : 'bg-surface-900 border-slate-700 text-rose-400 hover:border-rose-500/50'
-                }`}
-              >
-                {globalAlarmMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-              </button>
-            </HeaderIconTip>
-
-            {/* AI Engine Status (Icon-Only + Hover Tooltip) */}
-            <HeaderIconTip
-              label={
-                detectorStatus.state === 'ready'
-                  ? `AI ${detectorStatus.modelBase === 'mobilenet_v2' ? 'Akurat (MobileNetV2)' : 'Ringan (Lite)'} · ${detectorStatus.backend.toUpperCase()} Siap`
-                  : detectorStatus.state === 'error'
-                  ? `AI Error: ${detectorStatus.error || 'Gagal memuat model'}`
-                  : 'Memuat Model AI TensorFlow.js...'
-              }
-            >
-              <div
-                aria-label="Status AI Engine"
-                className={`relative p-2 rounded-xl border cursor-default transition ${
-                  detectorStatus.state === 'ready'
-                    ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-400'
-                    : detectorStatus.state === 'error'
-                    ? 'bg-rose-500/10 border-rose-500/35 text-rose-400'
-                    : 'bg-amber-500/10 border-amber-500/35 text-amber-400'
-                }`}
-              >
-                <Cpu className="w-4 h-4" />
-                <span
-                  className={`absolute top-1 right-1 w-1.5 h-1.5 rounded-full ${
-                    detectorStatus.state === 'ready'
-                      ? 'bg-emerald-400'
-                      : detectorStatus.state === 'error'
-                      ? 'bg-rose-500'
-                      : 'bg-amber-400 animate-pulse'
-                  }`}
-                />
-              </div>
-            </HeaderIconTip>
-
-            {/* RTSP Bridge Status (Icon-Only + Hover Tooltip) */}
-            <HeaderIconTip
-              label={
-                rtspHealth.ok && rtspHealth.ffmpegAvailable
-                  ? `RTSP Bridge Siap (${rtspHealth.ffmpegSource} · ${rtspHealth.activeStreams} stream aktif)`
-                  : 'RTSP Bridge Offline — jalankan npm.cmd run dev'
-              }
-            >
-              <div
-                aria-label="Status RTSP Bridge"
-                className={`relative p-2 rounded-xl border cursor-default transition ${
-                  rtspHealth.ok && rtspHealth.ffmpegAvailable
-                    ? 'bg-violet-500/10 border-violet-500/35 text-violet-400'
-                    : 'bg-slate-800/80 border-slate-700 text-slate-400'
-                }`}
-              >
-                <Radio className="w-4 h-4" />
-                <span
-                  className={`absolute top-1 right-1 w-1.5 h-1.5 rounded-full ${
-                    rtspHealth.ok && rtspHealth.ffmpegAvailable
-                      ? 'bg-emerald-400'
-                      : 'bg-slate-500'
-                  }`}
-                />
-              </div>
-            </HeaderIconTip>
-
-            {/* PWA Install App Icon Button (appears automatically when installable) */}
-            {installPromptEvent && !isPwaInstalled && (
-              <HeaderIconTip label="Install sebagai Aplikasi Desktop / HP (PWA)">
-                <button
-                  type="button"
-                  aria-label="Install Aplikasi PWA"
-                  onClick={handleInstallPwa}
-                  className="p-2 rounded-xl border bg-cyan-500/15 border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/25 transition"
-                >
-                  <MonitorDown className="w-4 h-4" />
-                </button>
-              </HeaderIconTip>
-            )}
+              <LayoutDashboard className="w-5 h-5" />
+              <span>{generalSettings.navDashboardLabel || 'Dashboard'}</span>
+            </button>
 
             <button
               type="button"
-              onClick={handleExportCsv}
-              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition"
+              onClick={() => setActiveTab('liveview')}
+              className={`am-navkey ${activeTab === 'liveview' ? 'is-on' : ''}`}
             >
-              <Download className="w-3.5 h-3.5" />
-              Export CSV
+              <Video className="w-5 h-5" />
+              <span>{generalSettings.navLiveViewLabel || 'Live View'}</span>
+              {openLiveCount > 0 && (
+                <span className="am-navkey__badge am-navkey__badge--info">{openLiveCount}</span>
+              )}
             </button>
 
-            {canManageRooms && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('alerts')}
+              className={`am-navkey ${activeTab === 'alerts' ? 'is-on' : ''}`}
+            >
+              <ShieldAlert className="w-5 h-5" />
+              <span>{generalSettings.navAlertsLabel || 'Peringatan'}</span>
+              {(unreadAlertsCount > 0 || activeIntrusionRooms.length > 0) && (
+                <span className="am-navkey__badge">
+                  {unreadAlertsCount || activeIntrusionRooms.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('users')}
+              className={`am-navkey ${activeTab === 'users' ? 'is-on' : ''}`}
+            >
+              <Users className="w-5 h-5" />
+              <span>{currentUser.role === 'admin' ? 'User' : 'Akun'}</span>
+            </button>
+
+            {canOpenSettings && (
               <button
                 type="button"
-                onClick={() => {
-                  setEditingRoom(null);
-                  setModalOpen(true);
-                }}
-                className="px-3.5 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition shadow-md shadow-cyan-950/40"
+                onClick={() => setActiveTab('settings')}
+                className={`am-navkey ${activeTab === 'settings' ? 'is-on' : ''}`}
               >
-                <Plus className="w-4 h-4" />
-                {generalSettings.addRoomButtonLabel || 'Tambah Ruangan'}
+                <Settings className="w-5 h-5" />
+                <span>
+                  {generalSettings.navSettingsLabel === 'General Setting'
+                    ? 'Setting'
+                    : generalSettings.navSettingsLabel || 'Setting'}
+                </span>
               </button>
             )}
+          </nav>
 
-            {/* Logout Button (Icon-Only + Hover Tooltip showing current user & role) */}
-            <HeaderIconTip
-              label={`Keluar (${currentUser.name} · @${currentUser.username} · ${currentUser.role})`}
+          <div className="am-keypad-foot">
+            <button
+              type="button"
+              onClick={handleLogout}
+              title={`Keluar (${currentUser.name} · @${currentUser.username})`}
+              className="am-navkey am-navkey--sm"
             >
-              <button
-                type="button"
-                aria-label="Logout"
-                onClick={handleLogout}
-                className="p-2 rounded-xl border bg-surface-900 border-slate-700 text-slate-300 hover:text-rose-400 hover:border-rose-500/40 transition"
-              >
-                <LogOut className="w-4 h-4" />
-              </button>
-            </HeaderIconTip>
+              <LogOut className="w-4 h-4" />
+              <span>Keluar</span>
+            </button>
           </div>
-        </div>
-      </header>
+        </aside>
 
-      <main className="relative z-10 flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
+        {/* Main Content Column */}
+        <div className="am-shell-main">
+          <div className="am-page-head">
+            <div>
+              <div className="am-page-head__eyebrow">
+                <ShieldCheck className="w-3.5 h-3.5 text-orange-500" />
+                <span>{generalSettings.appTitle || DEFAULT_GENERAL_SETTINGS.appTitle}</span>
+                {generalSettings.headerBadgeText.trim() && (
+                  <span>· {generalSettings.headerBadgeText}</span>
+                )}
+              </div>
+              <h1 className="am-page-head__title">{activePageTitle}</h1>
+              <p className="am-page-head__sub">{generalSettings.appSubtitle}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {renderHeaderUtilityControls()}
+            </div>
+          </div>
+
+          <main className="relative z-10 flex-1 w-full space-y-5">
         {/* Persistent Restricted Area Intrusion Banner (stays until Open View is clicked) */}
         {pendingPopupList.length > 0 && (
           <div className="bg-rose-950/65 border border-rose-500/80 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg shadow-rose-950/50">
@@ -2060,28 +2031,11 @@ export default function App() {
           </div>
         )}
 
-        {/* Restricted Area & Alerts Menu View */}
+        {/* Alerts History & Evidence Snapshots */}
         {activeTab === 'alerts' && (
           <AlertsCenter
-            rooms={rooms}
-            telemetryMap={telemetryMap}
             alerts={alerts}
-            globalAlarmMuted={globalAlarmMuted}
-            restrictedModelBase={restrictedModelBase}
-            ppeStatus={ppeStatus}
-            onRefreshPpeStatus={refreshPpeStatus}
-            reportSettings={alertReportSettings}
-            onChangeReportSettings={setAlertReportSettings}
             onManualSendReport={handleManualSendReport}
-            onChangeRestrictedModelBase={setRestrictedModelBase}
-            onToggleGlobalMute={() =>
-              setGlobalAlarmMuted((m) => {
-                if (!m) stopRestrictedAreaAlarm();
-                return !m;
-              })
-            }
-            onUpdateRoom={handleSaveRoom}
-            onEditRoom={handleEditRoomClick}
             onOpenRoomLiveView={handleOpenRoomLiveView}
             onAcknowledgeAlert={(id) =>
               setAlerts((prev) =>
@@ -2098,12 +2052,25 @@ export default function App() {
         {/* Users Management & Account View */}
         {activeTab === 'users' && <UsersView currentUser={currentUser} />}
 
-        {/* General Settings View */}
+        {/* Setting View (includes Restricted Area controls, Alarm Sound, ONNX PPE Models, Telegram/WA report config, Branding & Backup) */}
         {activeTab === 'settings' && canOpenSettings && (
           <GeneralSettingsView
             settings={generalSettings}
-            currentTheme={theme}
-            onSelectTheme={setTheme}
+            rooms={rooms}
+            alerts={alerts}
+            globalAlarmMuted={globalAlarmMuted}
+            restrictedModelBase={restrictedModelBase}
+            ppeStatus={ppeStatus}
+            onRefreshPpeStatus={refreshPpeStatus}
+            reportSettings={alertReportSettings}
+            onChangeReportSettings={setAlertReportSettings}
+            onChangeRestrictedModelBase={setRestrictedModelBase}
+            onToggleGlobalMute={() =>
+              setGlobalAlarmMuted((m) => {
+                if (!m) stopRestrictedAreaAlarm();
+                return !m;
+              })
+            }
             onChange={setGeneralSettings}
             onReset={() => setGeneralSettings({ ...DEFAULT_GENERAL_SETTINGS })}
             onExportFullBackup={handleExportFullBackup}
@@ -2819,9 +2786,10 @@ export default function App() {
                           onDropCard={handleDropCard}
                           onDragEndCard={handleDragEndCard}
                           onUpdateZone={handleUpdateZone}
+                          onToggleRestricted={handleToggleRestricted}
                           onToggleMotion={handleToggleMotion}
                           onUpdateRoomPpe={handleUpdateRoomPpe}
-                          onOpenPpeModelManager={() => setActiveTab('alerts')}
+                          onOpenPpeModelManager={() => setActiveTab(canOpenSettings ? 'settings' : 'alerts')}
                           onTelemetry={handleTelemetry}
                           onIntrusionAlert={handleIntrusionAlert}
                           onPpeViolationAlert={handlePpeViolationAlert}
@@ -2841,7 +2809,9 @@ export default function App() {
           })()}
         </section>
         </div>
-      </main>
+          </main>
+        </div>
+      </div>
 
       {/* Persistent Floating Alert Pop-ups (stay pinned on dashboard until Open View is clicked) */}
       {pendingPopupList.length > 0 && (

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Settings,
   Upload,
@@ -9,57 +9,70 @@ import {
   Layout,
   Palette,
   ShieldCheck,
+  ShieldAlert,
   Check,
-  Zap,
-  Image as ImageIcon,
   Download,
   HardDrive,
+  Cpu,
+  Volume2,
+  VolumeX,
+  Bell,
+  Send,
+  MessageCircle,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+  Music,
+  Square,
+  HardHat,
+  X,
 } from 'lucide-react';
-import type { AppTheme, BrandColorId, GeneralSettings } from '../types';
+import type {
+  AlarmSoundMode,
+  AlertReportSettings,
+  BrandColorId,
+  DetectorModelBase,
+  GeneralSettings,
+  IntrusionAlertRecord,
+  RoomConfig,
+  WhatsAppProvider,
+} from '../types';
 import {
   BRAND_COLOR_CLASSES,
-  CYBERPUNK_NEON_PRESETS,
   DEFAULT_GENERAL_SETTINGS,
 } from '../data/defaultSettings';
 import { BRAND_ICON_OPTIONS, BrandLogo } from './BrandLogo';
+import { playRestrictedAreaAlarm, stopRestrictedAreaAlarm } from '../services/alertAudio';
+import {
+  createTestReportSnapshot,
+  sendAlertScreenshotReport,
+  type DispatchChannel,
+} from '../services/reportDispatcher';
+import {
+  deletePpeModelApi,
+  downloadPpePresetApi,
+  getRoomRequiredPpe,
+  PPE_ITEM_META,
+  uploadPpeModelApi,
+  type PpeEngineStatus,
+} from '../services/ppeApi';
 
 interface GeneralSettingsViewProps {
   settings: GeneralSettings;
-  currentTheme: AppTheme;
-  onSelectTheme: (theme: AppTheme) => void;
+  rooms: RoomConfig[];
+  alerts: IntrusionAlertRecord[];
+  globalAlarmMuted: boolean;
+  restrictedModelBase: DetectorModelBase;
+  ppeStatus: PpeEngineStatus;
+  onRefreshPpeStatus: () => void;
+  reportSettings: AlertReportSettings;
+  onChangeReportSettings: (next: AlertReportSettings) => void;
+  onChangeRestrictedModelBase: (model: DetectorModelBase) => void;
+  onToggleGlobalMute: () => void;
   onChange: (next: GeneralSettings) => void;
   onReset: () => void;
   onExportFullBackup: () => void;
   onImportFullBackup: (jsonText: string) => { ok: boolean; message: string };
-}
-
-function resizeBackgroundFileToDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const maxW = 1600;
-        const scale = Math.min(1, maxW / Math.max(img.width, img.height));
-        const w = Math.max(320, Math.round(img.width * scale));
-        const h = Math.max(180, Math.round(img.height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(String(reader.result || ''));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', 0.8));
-      };
-      img.onerror = () => reject(new Error('Format gambar background tidak valid.'));
-      img.src = String(reader.result || '');
-    };
-    reader.onerror = () => reject(new Error('Gagal membaca file background.'));
-    reader.readAsDataURL(file);
-  });
 }
 
 function resizeLogoFileToDataUrl(file: File): Promise<string> {
@@ -102,20 +115,171 @@ function resizeLogoFileToDataUrl(file: File): Promise<string> {
 
 export const GeneralSettingsView: React.FC<GeneralSettingsViewProps> = ({
   settings,
-  currentTheme,
-  onSelectTheme,
+  rooms,
+  alerts,
+  globalAlarmMuted,
+  restrictedModelBase,
+  ppeStatus,
+  onRefreshPpeStatus,
+  reportSettings,
+  onChangeReportSettings,
+  onChangeRestrictedModelBase,
+  onToggleGlobalMute,
   onChange,
   onReset,
   onExportFullBackup,
   onImportFullBackup,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const cyberBgInputRef = useRef<HTMLInputElement | null>(null);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const [cyberBgError, setCyberBgError] = useState<string | null>(null);
   const [backupFeedback, setBackupFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [savedPulse, setSavedPulse] = useState(false);
+  const [notifPerm, setNotifPerm] = useState<string>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  );
+  const [testingChannel, setTestingChannel] = useState<DispatchChannel | null>(null);
+  const [testFeedback, setTestFeedback] = useState<{
+    channel: DispatchChannel;
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [alarmUploadError, setAlarmUploadError] = useState<string | null>(null);
+  const alarmFileInputRef = useRef<HTMLInputElement | null>(null);
+  const onnxFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [ppeActionBusy, setPpeActionBusy] = useState(false);
+  const [ppeActionError, setPpeActionError] = useState<string | null>(null);
+
+  const alarmMode: AlarmSoundMode = reportSettings.alarmSoundMode ?? 'default';
+  const alarmVolume = typeof reportSettings.alarmVolume === 'number' ? reportSettings.alarmVolume : 0.85;
+
+  const handleDownloadPresetModel = async (presetId: string) => {
+    setPpeActionError(null);
+    setPpeActionBusy(true);
+    const res = await downloadPpePresetApi({ presetId });
+    setPpeActionBusy(false);
+    if (!res.ok) {
+      setPpeActionError(res.error || 'Gagal mengunduh model ONNX.');
+    }
+    onRefreshPpeStatus();
+  };
+
+  const handleUploadOnnxModel = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPpeActionError(null);
+    if (!file.name.toLowerCase().endsWith('.onnx')) {
+      setPpeActionError('Pilih file model YOLO berformat .onnx');
+      e.target.value = '';
+      return;
+    }
+    setPpeActionBusy(true);
+    const res = await uploadPpeModelApi(file);
+    setPpeActionBusy(false);
+    e.target.value = '';
+    if (!res.ok) {
+      setPpeActionError(res.error || 'Gagal mengunggah file .onnx ke server.');
+    } else {
+      onRefreshPpeStatus();
+    }
+  };
+
+  const handleDeleteOnnxModel = async () => {
+    setPpeActionError(null);
+    setPpeActionBusy(true);
+    const res = await deletePpeModelApi();
+    setPpeActionBusy(false);
+    if (!res.ok) {
+      setPpeActionError(res.error || 'Gagal menghapus model ONNX.');
+    }
+    onRefreshPpeStatus();
+  };
+
+  const handleUploadAlarmSound = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setAlarmUploadError(null);
+
+    if (!file.type.startsWith('audio/') && !/\.(mp3|wav|ogg|m4a|webm|aac)$/i.test(file.name)) {
+      setAlarmUploadError('Pilih file audio yang valid (MP3, WAV, OGG, M4A, atau WebM).');
+      e.target.value = '';
+      return;
+    }
+    if (file.size > 4 * 1024 * 1024) {
+      setAlarmUploadError('Ukuran file audio maksimal 4 MB agar cepat tersinkron ke server.');
+      e.target.value = '';
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : null;
+      if (!dataUrl) {
+        setAlarmUploadError('Gagal membaca file audio.');
+        return;
+      }
+      onChangeReportSettings({
+        ...reportSettings,
+        alarmSoundMode: 'custom',
+        customAlarmDataUrl: dataUrl,
+        customAlarmFileName: file.name,
+      });
+    };
+    reader.onerror = () => {
+      setAlarmUploadError('Gagal membaca file audio dari perangkat.');
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const handleRemoveCustomAlarm = () => {
+    stopRestrictedAreaAlarm();
+    onChangeReportSettings({
+      ...reportSettings,
+      alarmSoundMode: 'default',
+      customAlarmDataUrl: null,
+      customAlarmFileName: null,
+    });
+  };
+
+  const restrictedRoomsCount = useMemo(() => rooms.filter((r) => r.isRestrictedArea).length, [rooms]);
+  const ppeRoomsCount = useMemo(() => rooms.filter((r) => getRoomRequiredPpe(r).length > 0).length, [rooms]);
+  const unreadCount = useMemo(() => alerts.filter((a) => !a.acknowledged).length, [alerts]);
+
+  const updateReport = <K extends keyof AlertReportSettings>(
+    key: K,
+    value: AlertReportSettings[K]
+  ) => {
+    onChangeReportSettings({ ...reportSettings, [key]: value });
+  };
+
+  const handleRequestNotifications = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    const res = await Notification.requestPermission();
+    setNotifPerm(res);
+  };
+
+  const handleTestChannel = async (channel: DispatchChannel) => {
+    setTestingChannel(channel);
+    setTestFeedback(null);
+    const snap = createTestReportSnapshot();
+    const res = await sendAlertScreenshotReport([channel], reportSettings, {
+      roomName: 'Tes Koneksi Laporan Peringatan',
+      floor: 'Sistem RoomSight',
+      personCount: 1,
+      maxConfidence: 0.96,
+      timestamp: Date.now(),
+      snapshotDataUrl: snap,
+      caption: `✅ Tes Pengiriman Laporan Screenshot RoomSight (${channel === 'telegram' ? 'Telegram' : 'WhatsApp'})\nWaktu: ${new Date().toLocaleString('id-ID')}`,
+    });
+    const detail = res.results[channel];
+    setTestFeedback({
+      channel,
+      ok: Boolean(detail?.ok ?? res.ok),
+      message: detail?.message || res.error || (res.ok ? 'Berhasil terkirim!' : 'Gagal mengirim.'),
+    });
+    setTestingChannel(null);
+  };
 
   const handleBackupFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -128,29 +292,6 @@ export const GeneralSettingsView: React.FC<GeneralSettingsViewProps> = ({
       setBackupFeedback({ ok: false, message: 'Gagal membaca file backup JSON.' });
     } finally {
       e.target.value = '';
-    }
-  };
-
-  const handleCyberBgUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setCyberBgError(null);
-    if (!file.type.startsWith('image/')) {
-      setCyberBgError('Pilih file gambar (JPG, PNG, WebP).');
-      return;
-    }
-    if (file.size > 10 * 1024 * 1024) {
-      setCyberBgError('Ukuran gambar maksimal 10 MB.');
-      return;
-    }
-    try {
-      const dataUrl = await resizeBackgroundFileToDataUrl(file);
-      onChange({ ...settings, cyberBgImageDataUrl: dataUrl });
-      if (currentTheme !== 'cyberpunk') {
-        onSelectTheme('cyberpunk');
-      }
-    } catch (err) {
-      setCyberBgError(err instanceof Error ? err.message : 'Gagal memuat gambar background.');
     }
   };
 
@@ -193,9 +334,9 @@ export const GeneralSettingsView: React.FC<GeneralSettingsViewProps> = ({
             <Settings className="w-6 h-6" />
           </div>
           <div>
-            <h2 className="text-base font-bold text-white">General Setting</h2>
+            <h2 className="text-base font-bold text-white">Setting</h2>
             <p className="text-xs text-slate-400">
-              Atur logo/ikon judul, penamaan halaman, judul bagian, serta label istilah di seluruh dashboard
+              Atur peringatan & area terlarang, suara alarm, model AI APD, laporan Telegram/WhatsApp, logo, serta penamaan label dashboard
             </p>
           </div>
         </div>
@@ -216,6 +357,649 @@ export const GeneralSettingsView: React.FC<GeneralSettingsViewProps> = ({
             Reset ke Default
           </button>
         </div>
+      </section>
+
+      {/* Moved from Peringatan: Menu Peringatan & Area Terlarang (Restricted Area) */}
+      <section className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <div className="w-11 h-11 rounded-2xl bg-rose-500/15 text-rose-400 flex items-center justify-center">
+            <ShieldAlert className="w-6 h-6" />
+          </div>
+          <div>
+            <h3 className="text-sm font-bold text-white">
+              Menu Peringatan & Area Terlarang (Restricted Area)
+            </h3>
+            <p className="text-xs text-slate-400">
+              {restrictedRoomsCount} CCTV Restricted Area · {ppeRoomsCount} CCTV Wajib APD/K3 ·{' '}
+              <span className={unreadCount > 0 ? 'text-rose-300 font-semibold' : 'text-emerald-300'}>
+                {unreadCount} peringatan belum ditinjau
+              </span>
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-surface-950 border border-rose-500/35 text-xs">
+            <Cpu className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            <span className="text-slate-400 hidden sm:inline">Model Restricted:</span>
+            <select
+              value={restrictedModelBase}
+              onChange={(e) => onChangeRestrictedModelBase(e.target.value as DetectorModelBase)}
+              title="Pilih akurasi model AI khusus untuk kamera Restricted Area"
+              className="bg-transparent text-rose-200 font-medium text-xs focus:outline-none"
+            >
+              <option value="mobilenet_v2" className="bg-surface-900 text-white">
+                Akurat (MobileNetV2)
+              </option>
+              <option value="lite_mobilenet_v2" className="bg-surface-900 text-white">
+                Ringan (Lite · Cepat)
+              </option>
+            </select>
+          </div>
+
+          <button
+            type="button"
+            onClick={onToggleGlobalMute}
+            className={`px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition ${
+              globalAlarmMuted
+                ? 'bg-slate-800 border-slate-700 text-slate-400'
+                : 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+            }`}
+          >
+            {globalAlarmMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+            {globalAlarmMuted ? 'Alarm Dibungkam' : 'Alarm Suara Aktif'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => playRestrictedAreaAlarm(reportSettings)}
+            className="px-3 py-1.5 rounded-xl bg-surface-950 hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 transition"
+          >
+            Tes Suara Alarm
+          </button>
+
+          {notifPerm !== 'unsupported' && (
+            <button
+              type="button"
+              onClick={handleRequestNotifications}
+              disabled={notifPerm === 'granted'}
+              className={`px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition ${
+                notifPerm === 'granted'
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  : 'bg-surface-950 hover:bg-slate-800 border-slate-700 text-slate-200'
+              }`}
+            >
+              <Bell className="w-3.5 h-3.5" />
+              {notifPerm === 'granted'
+                ? 'Notifikasi Desktop Aktif'
+                : notifPerm === 'denied'
+                ? 'Notifikasi Diblokir Browser'
+                : 'Aktifkan Notifikasi Desktop'}
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Moved from Peringatan: Custom Alarm Sound Configuration (Upload Own Audio + Built-in Presets) */}
+      <section className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-xl bg-amber-500/15 text-amber-400">
+              <Music className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-white">
+                Suara Alarm Peringatan (Bisa Upload Suara Sendiri)
+              </h3>
+              <p className="text-xs text-slate-400">
+                Pilih nada alarm bawaan atau upload file audio sendiri (MP3 / WAV / OGG / M4A, maks 4 MB) — otomatis tersimpan global di server
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => playRestrictedAreaAlarm(reportSettings)}
+              className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 text-xs font-semibold flex items-center gap-1.5 transition"
+            >
+              <Volume2 className="w-3.5 h-3.5" />
+              Putar Tes
+            </button>
+            <button
+              type="button"
+              onClick={() => stopRestrictedAreaAlarm()}
+              className="px-2.5 py-1.5 rounded-xl bg-surface-950 hover:bg-slate-800 border border-slate-700 text-slate-300 text-xs font-medium flex items-center gap-1 transition"
+            >
+              <Square className="w-3 h-3" />
+              Stop
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-center">
+          <div className="lg:col-span-5 flex flex-wrap gap-1.5">
+            {(
+              [
+                { id: 'default', label: 'Beep Standar' },
+                { id: 'siren', label: 'Sirine Darurat' },
+                { id: 'bell', label: 'Bel Peringatan' },
+                { id: 'custom', label: 'Suara Upload Sendiri' },
+              ] as { id: AlarmSoundMode; label: string }[]
+            ).map((opt) => {
+              const disabled = opt.id === 'custom' && !reportSettings.customAlarmDataUrl;
+              const active = alarmMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => updateReport('alarmSoundMode', opt.id)}
+                  className={`px-2.5 py-1.5 rounded-xl border text-xs font-medium transition ${
+                    active
+                      ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                      : disabled
+                      ? 'bg-surface-950/60 border-slate-800 text-slate-600 cursor-not-allowed'
+                      : 'bg-surface-950 border-slate-700 text-slate-300 hover:text-white hover:border-slate-600'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="lg:col-span-4 flex flex-wrap items-center gap-2">
+            <input
+              ref={alarmFileInputRef}
+              type="file"
+              accept="audio/*,.mp3,.wav,.ogg,.m4a,.webm"
+              onChange={handleUploadAlarmSound}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => alarmFileInputRef.current?.click()}
+              className="px-3 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-xs font-semibold flex items-center gap-1.5 transition"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              {reportSettings.customAlarmDataUrl ? 'Ganti File Audio' : 'Upload Suara Alarm'}
+            </button>
+
+            {reportSettings.customAlarmDataUrl && (
+              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-950 border border-slate-800 text-[11px] text-slate-300 max-w-[190px]">
+                <Music className="w-3 h-3 text-cyan-400 shrink-0" />
+                <span className="truncate" title={reportSettings.customAlarmFileName || 'Suara kustom'}>
+                  {reportSettings.customAlarmFileName || 'custom-alarm.mp3'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRemoveCustomAlarm}
+                  title="Hapus suara kustom"
+                  className="text-slate-500 hover:text-rose-400 ml-0.5 shrink-0"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-3 flex items-center gap-2.5 bg-surface-950 px-3 py-1.5 rounded-xl border border-slate-800">
+            <Volume2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <span className="text-[11px] text-slate-400 shrink-0">Volume</span>
+            <input
+              type="range"
+              min={10}
+              max={100}
+              step={5}
+              value={Math.round(alarmVolume * 100)}
+              onChange={(e) => updateReport('alarmVolume', Number(e.target.value) / 100)}
+              className="flex-1 accent-amber-400"
+            />
+            <span className="text-[11px] font-mono text-amber-300 w-8 text-right">
+              {Math.round(alarmVolume * 100)}%
+            </span>
+          </div>
+        </div>
+
+        {alarmUploadError && (
+          <p className="text-xs text-rose-300 flex items-center gap-1.5">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            {alarmUploadError}
+          </p>
+        )}
+      </section>
+
+      {/* Moved from Peringatan: Server-Side ONNX YOLO PPE / APD Model Manager */}
+      <section className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-xl bg-amber-500/15 text-amber-400">
+              <HardHat className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-white">
+                  Model AI Deteksi APD / K3 (ONNX YOLO di Server)
+                </h3>
+                <span
+                  className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold ${
+                    ppeStatus.modelLoaded
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : ppeStatus.downloadState.status === 'downloading'
+                      ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300 animate-pulse'
+                      : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                  }`}
+                >
+                  {ppeStatus.modelLoaded
+                    ? `ONNX Aktif · ${ppeStatus.modelSizeMb} MB`
+                    : ppeStatus.downloadState.status === 'downloading'
+                    ? `Mengunduh ${ppeStatus.downloadState.percent}%...`
+                    : 'Belum Terpasang (Fallback Helm Saja)'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Pasang model YOLOv8 ONNX di server untuk deteksi akurat <strong className="text-slate-200">Kacamata Kerja, Helm, Rompi Safety, Masker, & Sarung Tangan</strong> (pilih APD wajib per kamera di tab Live View)
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={onnxFileInputRef}
+              type="file"
+              accept=".onnx"
+              onChange={handleUploadOnnxModel}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={ppeActionBusy || ppeStatus.downloadState.status === 'downloading'}
+              onClick={() => onnxFileInputRef.current?.click()}
+              className="px-3 py-1.5 rounded-xl bg-surface-950 hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 font-medium flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Upload className="w-3.5 h-3.5 text-cyan-400" />
+              Upload .onnx Sendiri
+            </button>
+            {ppeStatus.modelLoaded && (
+              <button
+                type="button"
+                disabled={ppeActionBusy}
+                onClick={handleDeleteOnnxModel}
+                className="px-2.5 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 text-xs font-medium flex items-center gap-1 disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Hapus Model
+              </button>
+            )}
+          </div>
+        </div>
+
+        {ppeStatus.modelLoaded && (
+          <div className="p-3 rounded-xl bg-emerald-950/20 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="space-y-0.5">
+              <p className="text-emerald-200 font-semibold">
+                {ppeStatus.modelName} ({ppeStatus.inputSize})
+              </p>
+              <p className="text-[11px] text-slate-400">
+                Kelas terbaca otomatis: {Object.values(ppeStatus.classes).join(', ')}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {ppeStatus.supportedItems.map((it) => (
+                <span
+                  key={it}
+                  className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 text-[10px] font-semibold"
+                >
+                  ✓ {PPE_ITEM_META[it]?.label || it}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {ppeStatus.downloadState.status === 'downloading' && (
+          <div className="p-3 rounded-xl bg-cyan-950/25 border border-cyan-500/35 space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-cyan-200">
+              <span className="flex items-center gap-1.5 font-medium">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                Mengunduh {ppeStatus.downloadState.modelName}...
+              </span>
+              <span className="font-mono">
+                {ppeStatus.downloadState.downloadedMb} MB
+                {ppeStatus.downloadState.totalMb > 0 ? ` / ${ppeStatus.downloadState.totalMb} MB` : ''} ({ppeStatus.downloadState.percent}%)
+              </span>
+            </div>
+            <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className="h-full bg-cyan-400 transition-all duration-300"
+                style={{ width: `${Math.max(4, ppeStatus.downloadState.percent)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {ppeStatus.presets.map((preset) => {
+            const isActive = ppeStatus.modelFile === preset.fileName && ppeStatus.modelLoaded;
+            const isDownloadingThis =
+              ppeStatus.downloadState.status === 'downloading' &&
+              ppeStatus.downloadState.presetId === preset.id;
+            return (
+              <div
+                key={preset.id}
+                className={`p-3 rounded-xl border flex flex-col justify-between gap-2.5 ${
+                  isActive
+                    ? 'bg-emerald-950/15 border-emerald-500/40'
+                    : 'bg-surface-950 border-slate-800'
+                }`}
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-white">{preset.name}</p>
+                    <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                      ~{preset.approxSizeMb} MB
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1">{preset.description}</p>
+                  <div className="flex flex-wrap gap-1 mt-2">
+                    {preset.supportedItems.map((it) => (
+                      <span
+                        key={it}
+                        className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] text-slate-200"
+                      >
+                        {PPE_ITEM_META[it]?.label || it}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={
+                    isActive ||
+                    ppeActionBusy ||
+                    !ppeStatus.runtimeAvailable ||
+                    ppeStatus.downloadState.status === 'downloading'
+                  }
+                  onClick={() => handleDownloadPresetModel(preset.id)}
+                  className={`w-full py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+                    isActive
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 cursor-default'
+                      : 'bg-amber-500 hover:bg-amber-400 text-slate-950 disabled:opacity-50'
+                  }`}
+                >
+                  {isActive ? (
+                    <>
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      Model Aktif di Server
+                    </>
+                  ) : isDownloadingThis ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Mengunduh ({ppeStatus.downloadState.percent}%)...
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-3.5 h-3.5" />
+                      Download & Aktifkan ke Server
+                    </>
+                  )}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        {!ppeStatus.runtimeAvailable && ppeStatus.checked && (
+          <p className="text-xs text-rose-300 flex items-center gap-1.5">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            Runtime ONNX belum siap di server ({ppeStatus.runtimeError || 'jalankan npm install di server'}).
+          </p>
+        )}
+        {(ppeActionError || ppeStatus.downloadState.error) && (
+          <p className="text-xs text-rose-300 flex items-center gap-1.5">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            {ppeActionError || ppeStatus.downloadState.error}
+          </p>
+        )}
+      </section>
+
+      {/* Moved from Peringatan: Screenshot Report Dispatch Config (WhatsApp & Telegram) */}
+      <section className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-xl bg-sky-500/15 text-sky-400">
+              <Send className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-white">
+                Pengiriman Laporan Screenshot (WhatsApp / Telegram)
+              </h3>
+              <p className="text-xs text-slate-400">
+                Kirim foto bukti otomatis saat terjadi intrusi Restricted Area atau pelanggaran APD — bisa pilih Telegram, WA, atau keduanya
+              </p>
+            </div>
+          </div>
+
+          <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-surface-950 border border-slate-700 text-xs font-semibold text-slate-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={reportSettings.autoSendEnabled}
+              onChange={(e) => updateReport('autoSendEnabled', e.target.checked)}
+              className="rounded accent-cyan-400"
+            />
+            Kirim Otomatis Saat Peringatan
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Telegram Card */}
+          <div
+            className={`p-4 rounded-xl border space-y-3 transition ${
+              reportSettings.defaultTelegramEnabled
+                ? 'bg-sky-950/15 border-sky-500/40'
+                : 'bg-surface-950/70 border-slate-800'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Send className="w-4 h-4 text-sky-400" />
+                <span className="text-xs font-bold text-white">Telegram Bot (Gratis & Instan)</span>
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={reportSettings.defaultTelegramEnabled}
+                  onChange={(e) => updateReport('defaultTelegramEnabled', e.target.checked)}
+                  className="rounded accent-sky-400"
+                />
+                Aktifkan
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Bot Token (dari @BotFather)
+                </label>
+                <input
+                  type="password"
+                  value={reportSettings.telegramBotToken}
+                  onChange={(e) => updateReport('telegramBotToken', e.target.value)}
+                  placeholder="123456789:AAH..."
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-surface-900 border border-slate-700 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Chat ID / Group ID (pisah koma jika &gt;1)
+                </label>
+                <input
+                  type="text"
+                  value={reportSettings.telegramChatId}
+                  onChange={(e) => updateReport('telegramChatId', e.target.value)}
+                  placeholder="-1001234567890"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-surface-900 border border-slate-700 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[10px] text-slate-500">
+                Mengirim foto JPEG + caption lokasi & waktu via Telegram Bot API
+              </span>
+              <button
+                type="button"
+                disabled={testingChannel === 'telegram'}
+                onClick={() => handleTestChannel('telegram')}
+                className="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-200 text-[11px] font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+              >
+                {testingChannel === 'telegram' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Send className="w-3 h-3" />
+                )}
+                Tes Kirim Telegram
+              </button>
+            </div>
+          </div>
+
+          {/* WhatsApp Card */}
+          <div
+            className={`p-4 rounded-xl border space-y-3 transition ${
+              reportSettings.defaultWhatsAppEnabled
+                ? 'bg-emerald-950/15 border-emerald-500/40'
+                : 'bg-surface-950/70 border-slate-800'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <MessageCircle className="w-4 h-4 text-emerald-400" />
+                <span className="text-xs font-bold text-white">WhatsApp (WA) Gateway</span>
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={reportSettings.defaultWhatsAppEnabled}
+                  onChange={(e) => updateReport('defaultWhatsAppEnabled', e.target.checked)}
+                  className="rounded accent-emerald-400"
+                />
+                Aktifkan
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Provider / Gateway WA</label>
+                <select
+                  value={reportSettings.waProvider}
+                  onChange={(e) => updateReport('waProvider', e.target.value as WhatsAppProvider)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-surface-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-emerald-400"
+                >
+                  <option value="fonnte">Fonnte API (api.fonnte.com)</option>
+                  <option value="cloud_api">WhatsApp Cloud API (Meta)</option>
+                  <option value="webhook">Webhook / WAHA / Custom Server</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Nomor / Group WA Tujuan
+                </label>
+                <input
+                  type="text"
+                  value={reportSettings.waTarget}
+                  onChange={(e) => updateReport('waTarget', e.target.value)}
+                  placeholder="6281234567890"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-surface-900 border border-slate-700 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  {reportSettings.waProvider === 'webhook'
+                    ? 'API Key / Bearer Token (opsional)'
+                    : 'API Token'}
+                </label>
+                <input
+                  type="password"
+                  value={reportSettings.waToken}
+                  onChange={(e) => updateReport('waToken', e.target.value)}
+                  placeholder="Token gateway WA..."
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-surface-900 border border-slate-700 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+
+              {reportSettings.waProvider === 'cloud_api' && (
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Phone Number ID (Meta)
+                  </label>
+                  <input
+                    type="text"
+                    value={reportSettings.waPhoneNumberId}
+                    onChange={(e) => updateReport('waPhoneNumberId', e.target.value)}
+                    placeholder="1092837465..."
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-surface-900 border border-slate-700 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-emerald-400"
+                  />
+                </div>
+              )}
+
+              {reportSettings.waProvider === 'webhook' && (
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    URL Endpoint Webhook / WAHA
+                  </label>
+                  <input
+                    type="text"
+                    value={reportSettings.waWebhookUrl}
+                    onChange={(e) => updateReport('waWebhookUrl', e.target.value)}
+                    placeholder="http://localhost:3000/api/sendImage"
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-surface-900 border border-slate-700 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-emerald-400"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[10px] text-slate-500">
+                Screenshot dikirim sebagai lampiran gambar + detail lokasi
+              </span>
+              <button
+                type="button"
+                disabled={testingChannel === 'whatsapp'}
+                onClick={() => handleTestChannel('whatsapp')}
+                className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-[11px] font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+              >
+                {testingChannel === 'whatsapp' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <MessageCircle className="w-3 h-3" />
+                )}
+                Tes Kirim WA
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {testFeedback && (
+          <div
+            className={`p-2.5 rounded-xl border text-xs flex items-center gap-2 ${
+              testFeedback.ok
+                ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+                : 'bg-rose-500/10 border-rose-500/35 text-rose-200'
+            }`}
+          >
+            {testFeedback.ok ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            )}
+            <span>
+              <strong className="uppercase mr-1">{testFeedback.channel}:</strong>
+              {testFeedback.message}
+            </span>
+          </div>
+        )}
       </section>
 
       {/* Live Preview Bar */}
@@ -436,280 +1220,6 @@ export const GeneralSettingsView: React.FC<GeneralSettingsViewProps> = ({
         </div>
       </section>
 
-      {/* Section 1B: Cyberpunk Theme Customizer (Custom Background + Neon Intensity & Colors) */}
-      <section className="bg-surface-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Zap className="w-4 h-4 text-yellow-400" />
-            <div>
-              <h3 className="text-sm font-semibold text-white">
-                Kustomisasi Tema Cyberpunk (Background & Lampu Neon)
-              </h3>
-              <p className="text-[11px] text-slate-400">
-                Pasang wallpaper sendiri, atur intensitas cahaya neon, dan ganti palet warna lampu neon sesuka hati
-              </p>
-            </div>
-          </div>
-
-          {currentTheme !== 'cyberpunk' ? (
-            <button
-              type="button"
-              onClick={() => onSelectTheme('cyberpunk')}
-              className="px-3 py-1.5 rounded-xl bg-yellow-400 hover:bg-yellow-300 text-slate-950 text-xs font-bold flex items-center gap-1.5 transition"
-            >
-              <Zap className="w-3.5 h-3.5" />
-              Aktifkan Tema Cyberpunk
-            </button>
-          ) : (
-            <span className="px-2.5 py-1 rounded-xl bg-cyan-500/15 border border-cyan-500/40 text-xs font-semibold text-cyan-200">
-              Tema Cyberpunk Sedang Aktif
-            </span>
-          )}
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Custom Wallpaper Background */}
-          <div className="lg:col-span-5 p-4 rounded-xl bg-surface-950 border border-slate-800 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                <ImageIcon className="w-3.5 h-3.5 text-cyan-400" />
-                Background Tema Cyberpunk
-              </span>
-              {settings.cyberBgImageDataUrl && (
-                <button
-                  type="button"
-                  onClick={() => updateField('cyberBgImageDataUrl', null)}
-                  className="text-[11px] text-rose-400 hover:text-rose-300 flex items-center gap-1"
-                >
-                  <Trash2 className="w-3 h-3" />
-                  Hapus
-                </button>
-              )}
-            </div>
-
-            {settings.cyberBgImageDataUrl ? (
-              <div className="relative aspect-video rounded-lg overflow-hidden border border-slate-700 bg-black">
-                <img
-                  src={settings.cyberBgImageDataUrl}
-                  alt="Preview Cyberpunk Background"
-                  className="w-full h-full object-cover"
-                  style={{
-                    opacity: settings.cyberBgOpacity,
-                    filter: settings.cyberBgBlur > 0 ? `blur(${settings.cyberBgBlur}px)` : undefined,
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => cyberBgInputRef.current?.click()}
-                  className="absolute bottom-2 right-2 px-2.5 py-1 rounded-lg bg-slate-950/90 hover:bg-slate-800 border border-slate-600 text-[11px] text-white flex items-center gap-1"
-                >
-                  <Upload className="w-3 h-3" />
-                  Ganti Gambar
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => cyberBgInputRef.current?.click()}
-                className="w-full py-6 px-4 rounded-xl border border-dashed border-slate-700 hover:border-cyan-400 bg-surface-900/50 flex flex-col items-center justify-center gap-1.5 text-center transition"
-              >
-                <Upload className="w-5 h-5 text-cyan-400" />
-                <span className="text-xs font-medium text-slate-200">
-                  Upload Background Sendiri (JPG / PNG / WebP)
-                </span>
-                <span className="text-[11px] text-slate-500">
-                  Otomatis dioptimalkan agar ringan di browser
-                </span>
-              </button>
-            )}
-
-            {cyberBgError && <p className="text-[11px] text-rose-400">{cyberBgError}</p>}
-
-            <input
-              ref={cyberBgInputRef}
-              type="file"
-              accept="image/*"
-              onChange={handleCyberBgUpload}
-              className="hidden"
-            />
-
-            <div className="space-y-2.5 pt-1 text-xs">
-              <div>
-                <div className="flex items-center justify-between text-[11px] mb-1">
-                  <span className="text-slate-400">Opasitas / Kecerahan Background</span>
-                  <span className="font-mono text-cyan-300">
-                    {Math.round(settings.cyberBgOpacity * 100)}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.1}
-                  max={1}
-                  step={0.05}
-                  value={settings.cyberBgOpacity}
-                  onChange={(e) => updateField('cyberBgOpacity', Number(e.target.value))}
-                  className="w-full accent-cyan-400"
-                />
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between text-[11px] mb-1">
-                  <span className="text-slate-400">Efek Blur Background</span>
-                  <span className="font-mono text-cyan-300">{settings.cyberBgBlur}px</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={12}
-                  step={1}
-                  value={settings.cyberBgBlur}
-                  onChange={(e) => updateField('cyberBgBlur', Number(e.target.value))}
-                  className="w-full accent-cyan-400"
-                />
-              </div>
-
-              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-1">
-                <input
-                  type="checkbox"
-                  checked={settings.cyberScanlines}
-                  onChange={(e) => updateField('cyberScanlines', e.target.checked)}
-                  className="rounded accent-cyan-400"
-                />
-                Aktifkan Garis Scanline CRT Cyberpunk
-              </label>
-            </div>
-          </div>
-
-          {/* Neon Intensity & Colors */}
-          <div className="lg:col-span-7 p-4 rounded-xl bg-surface-950 border border-slate-800 space-y-4">
-            {/* Neon Intensity Slider */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-slate-200">Intensitas Cahaya Lampu Neon</span>
-                <span className="px-2 py-0.5 rounded bg-surface-900 border border-slate-700 font-mono text-cyan-300">
-                  {Math.round(settings.cyberNeonIntensity * 100)}%
-                  {settings.cyberNeonIntensity === 0
-                    ? ' (Mati)'
-                    : settings.cyberNeonIntensity >= 1.5
-                    ? ' (Overdrive)'
-                    : ''}
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={2}
-                step={0.1}
-                value={settings.cyberNeonIntensity}
-                onChange={(e) => updateField('cyberNeonIntensity', Number(e.target.value))}
-                className="w-full accent-cyan-400"
-              />
-              <div className="flex items-center justify-between text-[10px] text-slate-500">
-                <span>0% (Minimal)</span>
-                <span>100% (Standar HUD)</span>
-                <span>200% (Neon Maksimal)</span>
-              </div>
-            </div>
-
-            {/* 3 Custom Neon Color Pickers */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              {(
-                [
-                  {
-                    key: 'cyberPrimaryNeon',
-                    label: 'Neon Utama',
-                    hint: 'Header, tombol, aksen',
-                  },
-                  {
-                    key: 'cyberSecondaryNeon',
-                    label: 'Neon Sekunder',
-                    hint: 'Angka KPI, bingkai',
-                  },
-                  {
-                    key: 'cyberAlertNeon',
-                    label: 'Neon Peringatan',
-                    hint: 'Restricted & alert',
-                  },
-                ] as {
-                  key: 'cyberPrimaryNeon' | 'cyberSecondaryNeon' | 'cyberAlertNeon';
-                  label: string;
-                  hint: string;
-                }[]
-              ).map((c) => (
-                <div
-                  key={c.key}
-                  className="p-2.5 rounded-xl bg-surface-900 border border-slate-800 space-y-1.5"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-200">{c.label}</span>
-                    <span
-                      className="w-3 h-3 rounded-full border border-white/30"
-                      style={{
-                        backgroundColor: settings[c.key],
-                        boxShadow: `0 0 ${Math.round(10 * settings.cyberNeonIntensity)}px ${settings[c.key]}`,
-                      }}
-                    />
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      value={settings[c.key]}
-                      onChange={(e) => updateField(c.key, e.target.value)}
-                      className="w-8 h-7 rounded cursor-pointer bg-transparent border border-slate-700"
-                    />
-                    <input
-                      type="text"
-                      value={settings[c.key]}
-                      onChange={(e) => updateField(c.key, e.target.value)}
-                      className="flex-1 px-2 py-1 rounded-lg bg-surface-950 border border-slate-700 font-mono text-[11px] text-slate-200 uppercase"
-                    />
-                  </div>
-                  <p className="text-[10px] text-slate-500">{c.hint}</p>
-                </div>
-              ))}
-            </div>
-
-            {/* 1-Click Cyberpunk Neon Color Presets */}
-            <div className="space-y-2 pt-1">
-              <span className="text-[11px] font-medium text-slate-400">Preset Palet Lampu Neon</span>
-              <div className="flex flex-wrap gap-2">
-                {CYBERPUNK_NEON_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() =>
-                      onChange({
-                        ...settings,
-                        cyberPrimaryNeon: preset.primary,
-                        cyberSecondaryNeon: preset.secondary,
-                        cyberAlertNeon: preset.alert,
-                      })
-                    }
-                    className="px-2.5 py-1.5 rounded-xl bg-surface-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-2 transition"
-                  >
-                    <span className="flex items-center -space-x-1">
-                      <span
-                        className="w-3 h-3 rounded-full border border-black"
-                        style={{ backgroundColor: preset.primary }}
-                      />
-                      <span
-                        className="w-3 h-3 rounded-full border border-black"
-                        style={{ backgroundColor: preset.secondary }}
-                      />
-                      <span
-                        className="w-3 h-3 rounded-full border border-black"
-                        style={{ backgroundColor: preset.alert }}
-                      />
-                    </span>
-                    <span>{preset.label}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
       {/* Section 2: Page Menu & Section Titles */}
       <section className="bg-surface-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
         <div className="flex items-center gap-2">
@@ -723,7 +1233,7 @@ export const GeneralSettingsView: React.FC<GeneralSettingsViewProps> = ({
               { key: 'navDashboardLabel', label: 'Menu Tab 1 (Dashboard)' },
               { key: 'navLiveViewLabel', label: 'Menu Tab 2 (Live View)' },
               { key: 'navAlertsLabel', label: 'Menu Tab 3 (Peringatan)' },
-              { key: 'navSettingsLabel', label: 'Menu Tab 4 (General Setting)' },
+              { key: 'navSettingsLabel', label: 'Menu Tab 4 (Setting)' },
               { key: 'kpiTotalPersonsLabel', label: 'Kartu KPI 1 (Total Orang)' },
               { key: 'kpiBuildingOccupancyLabel', label: 'Kartu KPI 2 (Okupansi Gedung)' },
               { key: 'kpiActiveCamerasLabel', label: 'Kartu KPI 3 (Kamera Aktif)' },

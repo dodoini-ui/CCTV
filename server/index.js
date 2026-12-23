@@ -705,7 +705,16 @@ app.put('/api/preferences/me', requireAuth, (req, res) => {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const prev = userPrefsStore[req.authUser.id] || {};
 
-  const validThemes = ['dark', 'light', 'cyberpunk'];
+  const validThemes = ['atmosphere', 'atmosphere-dark'];
+  const normalizedTheme = validThemes.includes(body.theme)
+    ? body.theme
+    : body.theme === 'light'
+    ? 'atmosphere'
+    : body.theme === 'dark' || body.theme === 'cyberpunk'
+    ? 'atmosphere-dark'
+    : validThemes.includes(prev.theme)
+    ? prev.theme
+    : 'atmosphere-dark';
   const validWindows = [0, 1, 2, 4, 6, 9, 12];
   const validCols = [1, 2, 3, 4];
   const validSortKeys = [
@@ -721,7 +730,7 @@ app.put('/api/preferences/me', requireAuth, (req, res) => {
   ];
 
   const next = {
-    theme: validThemes.includes(body.theme) ? body.theme : prev.theme || 'dark',
+    theme: normalizedTheme,
     windowCount: validWindows.includes(Number(body.windowCount))
       ? Number(body.windowCount)
       : prev.windowCount ?? 4,

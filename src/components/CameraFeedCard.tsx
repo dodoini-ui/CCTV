@@ -83,6 +83,7 @@ interface CameraFeedCardProps {
   onDropCard?: (targetRoomId: string) => void;
   onDragEndCard?: () => void;
   onUpdateZone: (roomId: string, zone: DetectionZone) => void;
+  onToggleRestricted: (roomId: string) => void;
   onToggleMotion: (roomId: string) => void;
   onUpdateRoomPpe: (roomId: string, items: PpeItemId[]) => void;
   onOpenPpeModelManager?: () => void;
@@ -600,6 +601,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   onDropCard,
   onDragEndCard,
   onUpdateZone,
+  onToggleRestricted,
   onToggleMotion,
   onUpdateRoomPpe,
   onOpenPpeModelManager,
@@ -2211,6 +2213,35 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
             )}
           </div>
 
+          <CompactTip
+            label={
+              room.isRestrictedArea
+                ? 'Mode Restricted Area: AKTIF (Manusia + Gerak — klik untuk nonaktifkan)'
+                : 'Aktifkan Mode Restricted Area (Peringatan Manusia + Gerak)'
+            }
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setZoneMenuOpen(false);
+                setPpeMenuOpen(false);
+                onToggleRestricted(room.id);
+              }}
+              className={`${
+                compactHeader ? 'p-1.5' : 'px-2 py-1'
+              } rounded-lg text-[11px] font-medium flex items-center gap-1 border transition ${
+                isIntrusionActive
+                  ? 'bg-rose-500/25 text-rose-200 border-rose-400/70 animate-pulse'
+                  : room.isRestrictedArea
+                  ? 'bg-rose-500/15 text-rose-200 border-rose-500/45 hover:bg-rose-500/25'
+                  : 'bg-slate-800/90 text-slate-400 border-slate-700 hover:text-white hover:bg-slate-700'
+              }`}
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              {!compactHeader && <span>Restricted</span>}
+            </button>
+          </CompactTip>
+
           {room.isRestrictedArea && (
             <CompactTip
               label={
@@ -2898,7 +2929,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
             <EyeOff className="w-3.5 h-3.5 text-slate-500 shrink-0" />
             <span className="truncate">
               {ppeActive && !ppeModelLoaded && requiredPpe.some((i) => i !== 'helmet')
-                ? 'Model ONNX belum diunduh (buka tab Peringatan untuk download)'
+                ? 'Model ONNX belum diunduh (buka tab Setting untuk download)'
                 : ppeActive && count > 0
                 ? isHelmetViolationActive
                   ? `Pelanggaran APD: ${missingPpeSummaryEntries

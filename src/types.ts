@@ -188,7 +188,7 @@ export interface RtspHealth {
   activeStreams: number;
 }
 
-export type AppTheme = 'dark' | 'light' | 'cyberpunk';
+export type AppTheme = 'atmosphere' | 'atmosphere-dark';
 export type UserRole = 'admin' | 'operator' | 'viewer';
 
 export interface AuthUser {

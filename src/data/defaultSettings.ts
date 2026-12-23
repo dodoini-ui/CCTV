@@ -45,7 +45,7 @@ export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
   navDashboardLabel: 'Dashboard',
   navLiveViewLabel: 'Live View',
   navAlertsLabel: 'Peringatan',
-  navSettingsLabel: 'General Setting',
+  navSettingsLabel: 'Setting',
 
   kpiTotalPersonsLabel: 'Total Orang (Seluruh Gedung)',
   kpiBuildingOccupancyLabel: 'Okupansi Total Gedung',
@@ -178,7 +178,11 @@ export function loadSavedGeneralSettings(): GeneralSettings {
     const raw = localStorage.getItem(GENERAL_SETTINGS_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      return { ...DEFAULT_GENERAL_SETTINGS, ...parsed };
+      const merged = { ...DEFAULT_GENERAL_SETTINGS, ...parsed };
+      if (merged.navSettingsLabel === 'General Setting') {
+        merged.navSettingsLabel = 'Setting';
+      }
+      return merged;
     }
   } catch {
     // ignore storage errors
