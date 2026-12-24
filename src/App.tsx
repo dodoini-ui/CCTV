@@ -75,7 +75,9 @@ import {
 } from './services/reportDispatcher';
 import { fetchCurrentUser, logoutApi } from './services/authApi';
 import {
+  fetchCustomAlarmAudioApi,
   fetchGlobalConfigApi,
+  fetchGlobalConfigVersionApi,
   fetchPublicBrandingApi,
   fetchUserPreferencesApi,
   saveGlobalConfigApi,
@@ -383,7 +385,7 @@ export default function App() {
 
     const hydrateFromServer = async () => {
       const [globalRes, prefsRes] = await Promise.all([
-        fetchGlobalConfigApi(),
+        fetchGlobalConfigApi(true),
         fetchUserPreferencesApi(),
       ]);
       if (cancelled) return;
@@ -429,7 +431,31 @@ export default function App() {
           setGeneralSettings(nextGs);
         }
         if (cfg.alertReportSettings && typeof cfg.alertReportSettings === 'object') {
-          setAlertReportSettings({ ...DEFAULT_ALERT_REPORT_SETTINGS, ...cfg.alertReportSettings });
+          const nextAr = { ...DEFAULT_ALERT_REPORT_SETTINGS, ...cfg.alertReportSettings };
+          setAlertReportSettings(nextAr);
+
+          // Lazily hydrate heavy custom alarm audio blob AFTER initial render so startup stays tiny (~3 KB)
+          if (nextAr.customAlarmDataUrl === '__KEEP_SERVER_AUDIO__') {
+            setTimeout(async () => {
+              if (cancelled) return;
+              const audioRes = await fetchCustomAlarmAudioApi();
+              if (cancelled || !audioRes?.customAlarmDataUrl) return;
+              isApplyingServerRef.current = true;
+              setAlertReportSettings((prev) =>
+                prev.customAlarmDataUrl === '__KEEP_SERVER_AUDIO__'
+                  ? {
+                      ...prev,
+                      customAlarmDataUrl: audioRes.customAlarmDataUrl,
+                      customAlarmFileName:
+                        audioRes.customAlarmFileName ?? prev.customAlarmFileName,
+                    }
+                  : prev
+              );
+              setTimeout(() => {
+                isApplyingServerRef.current = false;
+              }, 50);
+            }, 900);
+          }
         }
         lastGlobalUpdatedAtRef.current = cfg.updatedAt || Date.now();
       } else if (globalRes.ok && !globalRes.config && currentUser.role !== 'viewer') {
@@ -519,7 +545,10 @@ export default function App() {
       if (!serverHydratedRef.current || pendingGlobalSaveRef.current || isApplyingServerRef.current) {
         return;
       }
-      const res = await fetchGlobalConfigApi();
+      const serverUpdatedAt = await fetchGlobalConfigVersionApi();
+      if (!serverUpdatedAt || serverUpdatedAt <= lastGlobalUpdatedAtRef.current) return;
+
+      const res = await fetchGlobalConfigApi(true);
       if (!res.ok || !res.config?.updatedAt) return;
       if (res.config.updatedAt <= lastGlobalUpdatedAtRef.current) return;
 
@@ -544,7 +573,14 @@ export default function App() {
         setGeneralSettings(nextGs);
       }
       if (cfg.alertReportSettings) {
-        setAlertReportSettings({ ...DEFAULT_ALERT_REPORT_SETTINGS, ...cfg.alertReportSettings });
+        const nextAr = { ...DEFAULT_ALERT_REPORT_SETTINGS, ...cfg.alertReportSettings };
+        setAlertReportSettings((prev) => ({
+          ...nextAr,
+          customAlarmDataUrl:
+            nextAr.customAlarmDataUrl === '__KEEP_SERVER_AUDIO__'
+              ? prev.customAlarmDataUrl
+              : nextAr.customAlarmDataUrl,
+        }));
       }
       setTimeout(() => {
         isApplyingServerRef.current = false;

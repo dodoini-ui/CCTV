@@ -23,12 +23,12 @@ export async function fetchPublicBrandingApi(): Promise<Partial<GeneralSettings>
   }
 }
 
-export async function fetchGlobalConfigApi(): Promise<{
+export async function fetchGlobalConfigApi(lite = true): Promise<{
   ok: boolean;
   config: GlobalServerConfig | null;
 }> {
   try {
-    const resp = await fetch('/api/config/global', {
+    const resp = await fetch(lite ? '/api/config/global?lite=1' : '/api/config/global', {
       headers: authHeaders(),
       cache: 'no-store',
     });
@@ -37,6 +37,41 @@ export async function fetchGlobalConfigApi(): Promise<{
     return data?.ok ? { ok: true, config: data.config ?? null } : { ok: false, config: null };
   } catch {
     return { ok: false, config: null };
+  }
+}
+
+export async function fetchGlobalConfigVersionApi(): Promise<number | null> {
+  try {
+    const resp = await fetch('/api/config/global/version', {
+      headers: authHeaders(),
+      cache: 'no-store',
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json().catch(() => null);
+    return data?.ok && typeof data.updatedAt === 'number' ? data.updatedAt : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchCustomAlarmAudioApi(): Promise<{
+  customAlarmDataUrl: string | null;
+  customAlarmFileName: string | null;
+} | null> {
+  try {
+    const resp = await fetch('/api/config/alarm-audio', {
+      headers: authHeaders(),
+      cache: 'no-store',
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json().catch(() => null);
+    if (!data?.ok) return null;
+    return {
+      customAlarmDataUrl: data.customAlarmDataUrl ?? null,
+      customAlarmFileName: data.customAlarmFileName ?? null,
+    };
+  } catch {
+    return null;
   }
 }
 

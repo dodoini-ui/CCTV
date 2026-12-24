@@ -1,7 +1,10 @@
 import { createWriteStream, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpus } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+
+const ONNX_INTRA_THREADS = Math.max(1, Math.min(4, Math.floor(cpus().length / 2) || 2));
 
 export const PPE_ITEMS = ['helmet', 'glasses', 'vest', 'mask', 'gloves'];
 
@@ -429,6 +432,8 @@ export function createPpeEngine(dataDir) {
       const s = await ort.InferenceSession.create(facePath, {
         executionProviders: ['cpu'],
         graphOptimizationLevel: 'all',
+        intraOpNumThreads: ONNX_INTRA_THREADS,
+        interOpNumThreads: 1,
       });
       faceAttribSession = s;
       faceAttribInputName = s.inputNames?.[0] || 'image';
@@ -498,6 +503,8 @@ export function createPpeEngine(dataDir) {
     const nextSession = await ort.InferenceSession.create(filePath, {
       executionProviders: ['cpu'],
       graphOptimizationLevel: 'all',
+      intraOpNumThreads: ONNX_INTRA_THREADS,
+      interOpNumThreads: 1,
     });
 
     const inName = nextSession.inputNames?.[0] || 'images';
@@ -895,9 +902,17 @@ export function createPpeEngine(dataDir) {
       const needGlasses = reqSet.has('glasses');
       const needMask = reqSet.has('mask');
 
-      // Stage 1: Full-frame YOLOv8 PPE pass
+      // 60x Fast-Path: If room ONLY requires glasses/mask AND FaceAttribNet is loaded AND persons are already localized,
+      // skip the heavy ~1450ms full-frame YOLOv8m pass and run only the ~20ms FaceAttribNet batched classifier!
+      const canUseFaceFastPath =
+        Boolean(faceAttribSession) &&
+        persons.length > 0 &&
+        reqSet.size > 0 &&
+        Array.from(reqSet).every((it) => it === 'glasses' || it === 'mask');
+
+      // Stage 1: Full-frame YOLOv8 PPE pass (skipped on FaceAttribNet fast-path!)
       let allRawImgCandidates = [];
-      if (session) {
+      if (session && !canUseFaceFastPath) {
         allRawImgCandidates = await runYoloOnCrop(
           rgba,
           imgW,

@@ -2,9 +2,10 @@ import express from 'express';
 import cors from 'cors';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, networkInterfaces } from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { createPpeEngine, PPE_MODEL_PRESETS } from './ppeEngine.js';
 
 // Works cleanly in both native ESM (`node server/index.js`) and esbuild CJS (`server.cjs`)
@@ -244,6 +245,30 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '20mb' }));
 
+// Zero-dependency Gzip compression for JSON API responses (> 1 KB)
+app.use((req, res, next) => {
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (!acceptEncoding.includes('gzip')) return next();
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    try {
+      const jsonStr = JSON.stringify(body);
+      if (jsonStr && jsonStr.length >= 1024 && !res.headersSent) {
+        const gz = gzipSync(Buffer.from(jsonStr, 'utf8'), { level: 6 });
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Length', String(gz.length));
+        return res.end(gz);
+      }
+    } catch {
+      // fall back to uncompressed json
+    }
+    return origJson(body);
+  };
+  return next();
+});
+
 const SOI = Buffer.from([0xff, 0xd8]);
 const EOI = Buffer.from([0xff, 0xd9]);
 
@@ -289,7 +314,7 @@ function stopWorker(url) {
   }
 }
 
-function getOrCreateWorker(url, fps = 3, width = 768) {
+function getOrCreateWorker(url, fps = 3, width = 640) {
   const existing = workerPool.get(url);
   if (existing && !existing.exited) {
     existing.lastAccessedAt = Date.now();
@@ -300,7 +325,7 @@ function getOrCreateWorker(url, fps = 3, width = 768) {
   }
 
   const safeFps = Math.min(10, Math.max(1, Number(fps) || 3));
-  const safeWidth = Math.min(1280, Math.max(320, Number(width) || 768));
+  const safeWidth = Math.min(1280, Math.max(320, Number(width) || 640));
 
   const args = [
     '-hide_banner',
@@ -320,7 +345,7 @@ function getOrCreateWorker(url, fps = 3, width = 768) {
     '-vcodec',
     'mjpeg',
     '-q:v',
-    '4',
+    '8',
     'pipe:1',
   ];
 
@@ -653,10 +678,50 @@ app.get('/api/config/branding', (_req, res) => {
   });
 });
 
-app.get('/api/config/global', requireAuth, (_req, res) => {
+function stripHeavyBlobsFromConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object') return cfg;
+  const next = { ...cfg };
+
+  if (cfg.generalSettings && typeof cfg.generalSettings === 'object') {
+    const { cyberBgImageDataUrl: _bg, ...liteGs } = cfg.generalSettings;
+    next.generalSettings = {
+      ...liteGs,
+      cyberBgImageDataUrl: null,
+    };
+  }
+
+  if (cfg.alertReportSettings && typeof cfg.alertReportSettings === 'object') {
+    const hasCustomAlarm = Boolean(cfg.alertReportSettings.customAlarmDataUrl);
+    next.alertReportSettings = {
+      ...cfg.alertReportSettings,
+      customAlarmDataUrl: hasCustomAlarm ? '__KEEP_SERVER_AUDIO__' : null,
+    };
+  }
+
+  return next;
+}
+
+app.get('/api/config/global/version', requireAuth, (_req, res) => {
   return res.json({
     ok: true,
-    config: globalConfigStore,
+    updatedAt: globalConfigStore?.updatedAt || 0,
+  });
+});
+
+app.get('/api/config/alarm-audio', requireAuth, (_req, res) => {
+  const ar = globalConfigStore?.alertReportSettings;
+  return res.json({
+    ok: true,
+    customAlarmDataUrl: ar?.customAlarmDataUrl || null,
+    customAlarmFileName: ar?.customAlarmFileName || null,
+  });
+});
+
+app.get('/api/config/global', requireAuth, (req, res) => {
+  const isLite = req.query.lite === '1' || req.query.lite === 'true';
+  return res.json({
+    ok: true,
+    config: isLite ? stripHeavyBlobsFromConfig(globalConfigStore) : globalConfigStore,
   });
 });
 
@@ -671,29 +736,37 @@ app.put('/api/config/global', requireAuth, (req, res) => {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const prev = globalConfigStore && typeof globalConfigStore === 'object' ? globalConfigStore : {};
 
+  const mergedGeneralSettings =
+    req.authUser.role === 'admin' || !prev.generalSettings
+      ? body.generalSettings && typeof body.generalSettings === 'object'
+        ? body.generalSettings
+        : prev.generalSettings || null
+      : prev.generalSettings;
+
+  let mergedAlertReport = prev.alertReportSettings || null;
+  if (body.alertReportSettings && typeof body.alertReportSettings === 'object') {
+    const incomingAr = { ...body.alertReportSettings };
+    if (incomingAr.customAlarmDataUrl === '__KEEP_SERVER_AUDIO__') {
+      incomingAr.customAlarmDataUrl = prev.alertReportSettings?.customAlarmDataUrl || null;
+    }
+    mergedAlertReport = incomingAr;
+  }
+
   const next = {
     rooms: Array.isArray(body.rooms) ? body.rooms : prev.rooms || [],
     sensitivity:
       body.sensitivity && typeof body.sensitivity === 'object'
         ? body.sensitivity
         : prev.sensitivity || null,
-    generalSettings:
-      req.authUser.role === 'admin' || !prev.generalSettings
-        ? body.generalSettings && typeof body.generalSettings === 'object'
-          ? body.generalSettings
-          : prev.generalSettings || null
-        : prev.generalSettings,
-    alertReportSettings:
-      body.alertReportSettings && typeof body.alertReportSettings === 'object'
-        ? body.alertReportSettings
-        : prev.alertReportSettings || null,
+    generalSettings: mergedGeneralSettings,
+    alertReportSettings: mergedAlertReport,
     updatedAt: Date.now(),
     updatedBy: req.authUser.username,
   };
 
   globalConfigStore = next;
   saveGlobalConfig(globalConfigStore);
-  return res.json({ ok: true, config: globalConfigStore });
+  return res.json({ ok: true, config: stripHeavyBlobsFromConfig(globalConfigStore) });
 });
 
 app.get('/api/preferences/me', requireAuth, (req, res) => {
@@ -991,7 +1064,8 @@ app.get('/api/rtsp/test', (req, res) => {
 app.get('/api/rtsp/frame', async (req, res) => {
   const streamUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
   const fps = Math.min(10, Math.max(1, Number(req.query.fps) || 3));
-  const width = Math.min(1280, Math.max(320, Number(req.query.width) || 768));
+  const width = Math.min(1280, Math.max(320, Number(req.query.width) || 640));
+  const sinceSeq = Number(req.query.since || 0);
 
   if (!isValidStreamUrl(streamUrl)) {
     return res.status(400).json({ error: 'URL RTSP/stream tidak valid.' });
@@ -1014,6 +1088,17 @@ app.get('/api/rtsp/frame', async (req, res) => {
         }, 8500);
         worker.waiters.push({ resolve, reject, timer });
       });
+    }
+
+    // Zero-byte fast return if client already received this exact frame sequence
+    if (sinceSeq > 0 && worker.frameSeq === sinceSeq) {
+      res.set({
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        'X-Frame-Seq': String(worker.frameSeq),
+        'X-Frame-Age-Ms': String(Math.max(0, Date.now() - worker.updatedAt)),
+        'Access-Control-Allow-Origin': '*',
+      });
+      return res.status(204).end();
     }
 
     res.set({
@@ -1389,11 +1474,65 @@ app.post('/api/alerts/send-report', async (req, res) => {
 });
 
 // Serve built React + PWA frontend directly in Standalone / Production 1-port mode
+// Includes in-memory gzip cache for JS/CSS/HTML/SVG so initial load over WAN is ~75% smaller
 if (existsSync(DIST_INDEX)) {
+  const gzipAssetCache = new Map();
+  const COMPRESSIBLE_MIME = {
+    '.js': 'application/javascript; charset=utf-8',
+    '.mjs': 'application/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.html': 'text/html; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.json': 'application/json; charset=utf-8',
+    '.webmanifest': 'application/manifest+json; charset=utf-8',
+  };
+
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' || req.path.startsWith('/api/')) return next();
+    const acceptEncoding = String(req.headers['accept-encoding'] || '');
+    if (!acceptEncoding.includes('gzip')) return next();
+
+    const relPath = req.path === '/' ? '/index.html' : req.path;
+    const ext = path.extname(relPath).toLowerCase();
+    const contentType = COMPRESSIBLE_MIME[ext];
+    if (!contentType) return next();
+
+    const resolved = path.resolve(DIST_DIR, '.' + relPath);
+    if (!resolved.startsWith(DIST_DIR) || !existsSync(resolved)) return next();
+
+    try {
+      const st = statSync(resolved);
+      if (!st.isFile() || st.size < 512) return next();
+
+      const cacheKey = `${resolved}:${st.mtimeMs}`;
+      let gzBuf = gzipAssetCache.get(cacheKey);
+      if (!gzBuf) {
+        gzBuf = gzipSync(readFileSync(resolved), { level: 6 });
+        if (gzipAssetCache.size > 60) gzipAssetCache.clear();
+        gzipAssetCache.set(cacheKey, gzBuf);
+      }
+
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Length', String(gzBuf.length));
+      if (relPath.startsWith('/assets/')) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      } else if (relPath.endsWith('sw.js') || relPath.endsWith('index.html')) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      }
+      return res.end(gzBuf);
+    } catch {
+      return next();
+    }
+  });
+
   app.use(
     express.static(DIST_DIR, {
       setHeaders: (res, filePath) => {
-        if (filePath.endsWith('sw.js')) {
+        if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else if (filePath.endsWith('sw.js')) {
           res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         } else if (filePath.endsWith('.webmanifest')) {
           res.setHeader('Content-Type', 'application/manifest+json');

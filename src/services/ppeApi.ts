@@ -188,17 +188,10 @@ export function encodeFrameToJpegBase64(
   }
 }
 
-export async function detectPpeOnServerApi(payload: {
-  rtspUrl?: string;
-  imageBase64?: string | null;
-  requiredItems: PpeItemId[];
-  persons: PersonBox[];
-  confidence: number;
-  srcW: number;
-  srcH: number;
-}): Promise<{
+export interface PpeDetectResponse {
   ok: boolean;
   busy?: boolean;
+  cached?: boolean;
   engine: 'onnx-yolo' | 'none';
   inferenceMs?: number;
   ppeBoxes?: PpeDetectionBox[];
@@ -206,18 +199,80 @@ export async function detectPpeOnServerApi(payload: {
   missingSummary?: Partial<Record<PpeItemId, number>>;
   totalViolations?: number;
   supportedItems?: PpeItemId[];
-}> {
-  try {
-    const resp = await fetch('/api/ppe/detect', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify(payload),
-    });
-    if (!resp.ok) return { ok: false, engine: 'none' };
-    const data = await resp.json().catch(() => null);
-    if (!data) return { ok: false, engine: 'none' };
-    return data;
-  } catch {
-    return { ok: false, engine: 'none' };
+}
+
+// Strict client-side single-flight serialization + per-room adaptive cooldown
+// Prevents overlapping 760ms-3.5s `/api/ppe/detect` calls from piling up on CPU or saturating sockets
+let ppeInFlight: Promise<unknown> = Promise.resolve();
+let ppePendingCount = 0;
+let lastObservedInferenceMs = 400;
+const roomPpeCache = new Map<
+  string,
+  { timestamp: number; requiredKey: string; result: PpeDetectResponse }
+>();
+
+export async function detectPpeOnServerApi(payload: {
+  roomId?: string;
+  rtspUrl?: string;
+  imageBase64?: string | null;
+  requiredItems: PpeItemId[];
+  persons: PersonBox[];
+  confidence: number;
+  srcW: number;
+  srcH: number;
+}): Promise<PpeDetectResponse> {
+  const roomKey = payload.roomId || payload.rtspUrl || 'default';
+  const reqKey = [...payload.requiredItems].sort().join(',');
+  const now = Date.now();
+  const cached = roomPpeCache.get(roomKey);
+
+  // Adaptive per-room cooldown: scales gently with actual server inference time (min 2.2s, max 5s)
+  const cooldownMs = Math.min(5000, Math.max(2200, Math.round(lastObservedInferenceMs * 1.45)));
+  if (cached && cached.requiredKey === reqKey && now - cached.timestamp < cooldownMs) {
+    return {
+      ...cached.result,
+      cached: true,
+    };
   }
+
+  // If queue already has waiting jobs, return cached result instead of piling up duplicate requests
+  if (ppePendingCount >= 2 && cached && cached.requiredKey === reqKey) {
+    return { ...cached.result, cached: true };
+  }
+
+  ppePendingCount += 1;
+  const run = async (): Promise<PpeDetectResponse> => {
+    try {
+      const { roomId: _roomId, ...bodyPayload } = payload;
+      const resp = await fetch('/api/ppe/detect', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify(bodyPayload),
+      });
+      if (!resp.ok) return { ok: false, engine: 'none' };
+      const data: PpeDetectResponse | null = await resp.json().catch(() => null);
+      if (!data) return { ok: false, engine: 'none' };
+      if (data.ok) {
+        if (typeof data.inferenceMs === 'number' && data.inferenceMs > 0) {
+          lastObservedInferenceMs = Math.round(
+            lastObservedInferenceMs * 0.5 + data.inferenceMs * 0.5
+          );
+        }
+        roomPpeCache.set(roomKey, {
+          timestamp: Date.now(),
+          requiredKey: reqKey,
+          result: data,
+        });
+      }
+      return data;
+    } catch {
+      return { ok: false, engine: 'none' };
+    } finally {
+      ppePendingCount = Math.max(0, ppePendingCount - 1);
+    }
+  };
+
+  const next = ppeInFlight.then(run, run);
+  ppeInFlight = next.catch(() => undefined);
+  return next;
 }

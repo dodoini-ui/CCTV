@@ -129,7 +129,7 @@ export function playRestrictedAreaAlarm(settings?: Partial<AlertReportSettings> 
 
   stopRestrictedAreaAlarm();
 
-  if (mode === 'custom' && customDataUrl) {
+  if (mode === 'custom' && customDataUrl && customDataUrl.startsWith('data:')) {
     try {
       const audio = new Audio(customDataUrl);
       audio.volume = Math.min(1, Math.max(0.05, volume));

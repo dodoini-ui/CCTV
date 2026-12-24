@@ -49,6 +49,7 @@ import {
   getRoomRequiredPpe,
   PPE_ITEM_META,
 } from '../services/ppeApi';
+import { scheduleRtspFrameFetch } from '../services/rtspFrameScheduler';
 import { getOccupancyLevel, isRestrictedScheduleActive } from '../data/defaultRooms';
 import {
   DEFAULT_ZONE_POINTS,
@@ -621,6 +622,8 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   const demoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveViewportRef = useRef<HTMLDivElement | null>(null);
+  const cardRootRef = useRef<HTMLDivElement | null>(null);
+  const isInViewRef = useRef<boolean>(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const stabilizerRef = useRef<RoomOccupancyStabilizer>(new RoomOccupancyStabilizer());
   const motionDetectorRef = useRef<RoomMotionDetector>(new RoomMotionDetector());
@@ -955,6 +958,20 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     [room, onPpeViolationAlert]
   );
 
+  // Viewport-based IntersectionObserver so off-screen cameras throttle frame polling cleanly
+  useEffect(() => {
+    const el = cardRootRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        isInViewRef.current = Boolean(entries[0]?.isIntersecting);
+      },
+      { threshold: 0.05 }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
+
   // 1. WEBCAM SOURCE (stays active in background even when Live View is closed)
   useEffect(() => {
     if (!room.enabled || room.sourceType !== 'webcam') return;
@@ -1037,6 +1054,15 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     let inFlight = false;
     let controller: AbortController | null = null;
     let lastAiAt = 0;
+    let lastFrameSeq = 0;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    // Deterministic per-camera startup stagger (120ms-620ms) so multiple cameras don't burst at t=0
+    let idHash = 0;
+    for (let i = 0; i < room.id.length; i++) {
+      idHash = (idHash * 31 + room.id.charCodeAt(i)) >>> 0;
+    }
+    const initialStaggerMs = 120 + (idHash % 500);
 
     onTelemetry(room.id, {
       status: 'connecting',
@@ -1044,7 +1070,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     });
 
     const paintBitmapToDisplay = (bitmap: ImageBitmap) => {
-      if (!liveViewOpen || !rtspDisplayCanvasRef.current) return;
+      if (!liveViewOpen || !isInViewRef.current || !rtspDisplayCanvasRef.current) return;
       const canvas = rtspDisplayCanvasRef.current;
       if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
         canvas.width = bitmap.width;
@@ -1056,19 +1082,36 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
       }
     };
 
+    const scheduleNextTick = () => {
+      if (cancelled) return;
+      const visibleLive = liveViewOpen && isInViewRef.current;
+      // When Live View is open AND visible in viewport -> smooth FPS; otherwise -> background AI interval only
+      const nextDelayMs = visibleLive
+        ? Math.max(350, Math.round(1000 / Math.min(3, room.rtspFps || 2)))
+        : Math.max(1200, detectionIntervalMs);
+      timerId = setTimeout(tick, nextDelayMs);
+    };
+
     const tick = async () => {
       if (cancelled || inFlight) return;
       inFlight = true;
       controller = new AbortController();
 
       try {
+        const visibleLive = liveViewOpen && isInViewRef.current;
         const fps = room.rtspFps || 3;
-        const width = liveViewOpen ? 768 : 512;
-        const endpoint = `/api/rtsp/frame?url=${encodeURIComponent(url)}&fps=${fps}&width=${width}`;
-        const resp = await fetch(endpoint, {
+        const width = visibleLive ? 640 : 512;
+        const sinceParam = lastFrameSeq > 0 ? `&since=${lastFrameSeq}` : '';
+        const endpoint = `/api/rtsp/frame?url=${encodeURIComponent(url)}&fps=${fps}&width=${width}${sinceParam}`;
+        const resp = await scheduleRtspFrameFetch(endpoint, {
+          priority: visibleLive ? 'high' : 'low',
           signal: controller.signal,
-          cache: 'no-store',
         });
+
+        // 204 No Content: camera hasn't produced a newer frame since lastFrameSeq (0 bytes transferred!)
+        if (resp.status === 204) {
+          return;
+        }
 
         if (!resp.ok) {
           let errMsg = `HTTP ${resp.status}`;
@@ -1081,12 +1124,15 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           throw new Error(errMsg);
         }
 
+        const seqHeader = Number(resp.headers.get('X-Frame-Seq') || 0);
+        if (seqHeader > 0) lastFrameSeq = seqHeader;
+
         const blob = await resp.blob();
         if (cancelled) return;
 
         const bitmap = await createImageBitmap(blob);
         try {
-          // Paint live canvas ONLY when the user explicitly opened Live View
+          // Paint live canvas ONLY when the user explicitly opened Live View AND card is in viewport
           paintBitmapToDisplay(bitmap);
 
           const now = Date.now();
@@ -1133,7 +1179,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
               stabilizationLevel
             );
 
-            // Modular PPE / APD evaluation: Server ONNX YOLO (if model installed) or built-in Helmet fallback
+            // Modular PPE / APD evaluation: Server ONNX YOLO (only when at least 1 person is detected!)
             const reqPpe = getRoomRequiredPpe(room);
             let finalDetections: PersonBox[] = stabilized.detections;
             let ppeBoxes: PpeDetectionBox[] = [];
@@ -1143,9 +1189,10 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
             let helmetWearing = 0;
             let helmetMissing = 0;
 
-            if (reqPpe.length > 0) {
+            if (reqPpe.length > 0 && stabilized.detections.length > 0) {
               if (ppeModelLoaded) {
                 const srvPpe = await detectPpeOnServerApi({
+                  roomId: room.id,
                   rtspUrl: url,
                   requiredItems: reqPpe,
                   persons: stabilized.detections,
@@ -1271,18 +1318,16 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
         });
       } finally {
         inFlight = false;
+        scheduleNextTick();
       }
     };
 
-    // When Live View is closed, only poll at detectionIntervalMs (minimum CPU/network!).
-    // When Live View is open, refresh preview smoothly (~350ms) while AI still runs at detectionIntervalMs.
-    const pollMs = liveViewOpen ? Math.min(350, detectionIntervalMs) : detectionIntervalMs;
-    const timer = setInterval(tick, pollMs);
-    tick();
+    // Staggered sequential timer (never overlaps with itself, adapts smoothly to viewport visibility)
+    timerId = setTimeout(tick, initialStaggerMs);
 
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      if (timerId) clearTimeout(timerId);
       controller?.abort();
     };
   }, [
@@ -1393,7 +1438,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
       let helmetWearing = 0;
       let helmetMissing = 0;
 
-      if (reqPpe.length > 0) {
+      if (reqPpe.length > 0 && stabilized.detections.length > 0) {
         if (ppeModelLoaded) {
           const imgB64 = encodeFrameToJpegBase64(
             inputEl,
@@ -1403,6 +1448,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           );
           if (imgB64) {
             const srvPpe = await detectPpeOnServerApi({
+              roomId: room.id,
               imageBase64: imgB64,
               requiredItems: reqPpe,
               persons: stabilized.detections,
@@ -2017,6 +2063,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
 
   return (
     <div
+      ref={cardRootRef}
       draggable={!editingZone && !videoWallMode && !isSingleFullscreen}
       onDragStart={(e) => {
         if (editingZone || videoWallMode || isSingleFullscreen) {

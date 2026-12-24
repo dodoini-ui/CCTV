@@ -1,8 +1,29 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
+/**
+ * Adds `fetchpriority="high"` to the main entry JS bundle & modulepreload hints
+ * so core app scripts always bypass low-priority camera thumbnail queues.
+ */
+function priorityHintsPlugin(): Plugin {
+  return {
+    name: 'roomsight-priority-hints',
+    transformIndexHtml(html) {
+      return html
+        .replace(
+          /<script type="module" crossorigin src="(\/assets\/index-[^"]+\.js)"><\/script>/,
+          '<script type="module" crossorigin fetchpriority="high" src="$1"></script>'
+        )
+        .replace(
+          /<link rel="modulepreload" crossorigin href="(\/assets\/vendor-react-[^"]+\.js)">/,
+          '<link rel="modulepreload" crossorigin fetchpriority="high" href="$1">'
+        );
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), priorityHintsPlugin()],
   build: {
     rollupOptions: {
       output: {
