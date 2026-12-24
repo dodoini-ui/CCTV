@@ -50,6 +50,8 @@ export interface PpeEngineStatus {
   modelFile: string | null;
   modelSizeMb: number;
   inputSize: string;
+  faceAttribLoaded?: boolean;
+  faceAttribSizeMb?: number;
   classes: Record<string, string>;
   supportedItems: PpeItemId[];
   explicitViolationItems: PpeItemId[];
@@ -66,6 +68,8 @@ export const INITIAL_PPE_STATUS: PpeEngineStatus = {
   modelFile: null,
   modelSizeMb: 0,
   inputSize: '640×640',
+  faceAttribLoaded: false,
+  faceAttribSizeMb: 0,
   classes: {},
   supportedItems: [],
   explicitViolationItems: [],
@@ -163,10 +167,11 @@ let frameEncodeCanvas: HTMLCanvasElement | null = null;
 export function encodeFrameToJpegBase64(
   source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | ImageBitmap,
   srcW: number,
-  srcH: number
+  srcH: number,
+  highDetail = false
 ): string | null {
   if (typeof document === 'undefined' || srcW <= 0 || srcH <= 0) return null;
-  const maxW = 640;
+  const maxW = highDetail ? 960 : 640;
   const scale = srcW > maxW ? maxW / srcW : 1;
   const w = Math.max(64, Math.round(srcW * scale));
   const h = Math.max(64, Math.round(srcH * scale));
@@ -177,7 +182,7 @@ export function encodeFrameToJpegBase64(
   if (!ctx) return null;
   try {
     ctx.drawImage(source, 0, 0, w, h);
-    return frameEncodeCanvas.toDataURL('image/jpeg', 0.78);
+    return frameEncodeCanvas.toDataURL('image/jpeg', highDetail ? 0.86 : 0.78);
   } catch {
     return null;
   }

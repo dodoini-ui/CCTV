@@ -644,6 +644,11 @@ export const GeneralSettingsView: React.FC<GeneralSettingsViewProps> = ({
               <p className="text-[11px] text-slate-400">
                 Kelas terbaca otomatis: {Object.values(ppeStatus.classes).join(', ')}
               </p>
+              {ppeStatus.faceAttribLoaded && (
+                <p className="text-[11px] text-cyan-300 font-medium">
+                  ✓ FaceAttribNet Aktif ({ppeStatus.faceAttribSizeMb} MB) — Deteksi Kacamata Safety Bening, Kacamata Biasa &amp; Kacamata Gelap + Zoom Kepala
+                </p>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-1">
               {ppeStatus.supportedItems.map((it) => (

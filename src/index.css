@@ -210,13 +210,15 @@
 }
 
 .am-shell-main {
+  position: relative;
+  z-index: 10;
   display: flex;
   flex-direction: column;
   gap: 20px;
   min-width: 0;
 }
 
-/* 88px Sticky Tactile Keypad Rail */
+/* 88px Sticky Tactile Keypad Rail (stays below tooltips & popovers in main area) */
 .am-keypad {
   position: sticky;
   top: 20px;
@@ -228,7 +230,7 @@
   flex-direction: column;
   align-items: center;
   gap: 10px;
-  z-index: 30;
+  z-index: 1;
   background: linear-gradient(160deg, var(--am-surface-top), var(--am-surface-bottom));
   box-shadow: var(--am-raise);
 }
@@ -397,7 +399,7 @@
     justify-content: space-between;
     padding: 8px 10px;
     border-radius: 22px;
-    z-index: 45;
+    z-index: 20;
   }
 
   .am-keypad-nav {

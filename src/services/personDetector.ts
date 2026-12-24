@@ -1,5 +1,4 @@
-import * as tf from '@tensorflow/tfjs';
-import * as cocoSsd from '@tensorflow-models/coco-ssd';
+import type * as cocoSsdTypes from '@tensorflow-models/coco-ssd';
 import type { DetectorModelBase, PersonBox } from '../types';
 
 export interface DetectionResult {
@@ -58,10 +57,23 @@ export interface DetectorStatus {
   error?: string;
 }
 
-const modelCache = new Map<DetectorModelBase, cocoSsd.ObjectDetection>();
-const loadingPromises = new Map<DetectorModelBase, Promise<cocoSsd.ObjectDetection>>();
+const modelCache = new Map<DetectorModelBase, cocoSsdTypes.ObjectDetection>();
+const loadingPromises = new Map<DetectorModelBase, Promise<cocoSsdTypes.ObjectDetection>>();
+let tfModulePromise:
+  | Promise<[typeof import('@tensorflow/tfjs'), typeof import('@tensorflow-models/coco-ssd')]>
+  | null = null;
 let activeModelBase: DetectorModelBase = 'mobilenet_v2';
 let currentBackend = 'initializing';
+
+function loadTfModules() {
+  if (!tfModulePromise) {
+    tfModulePromise = Promise.all([
+      import('@tensorflow/tfjs'),
+      import('@tensorflow-models/coco-ssd'),
+    ]);
+  }
+  return tfModulePromise;
+}
 
 // Serialize TF.js inference calls so multiple camera feeds don't contend for WebGL textures simultaneously
 let inferenceQueue: Promise<unknown> = Promise.resolve();
@@ -124,7 +136,7 @@ function getScaledInputForAi(
 export async function loadPersonDetector(
   base: DetectorModelBase = activeModelBase
 ): Promise<{
-  model: cocoSsd.ObjectDetection;
+  model: cocoSsdTypes.ObjectDetection;
   backend: string;
   modelBase: DetectorModelBase;
 }> {
@@ -137,6 +149,7 @@ export async function loadPersonDetector(
   let promise = loadingPromises.get(base);
   if (!promise) {
     promise = (async () => {
+      const [tf, cocoSsd] = await loadTfModules();
       await tf.ready();
       try {
         if (tf.getBackend() !== 'webgl') {

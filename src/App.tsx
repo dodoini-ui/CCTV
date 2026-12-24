@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Users,
   Video,
@@ -88,15 +88,37 @@ import {
   type PpeEngineStatus,
 } from './services/ppeApi';
 import { CameraFeedCard } from './components/CameraFeedCard';
-import { OccupancyChart } from './components/OccupancyChart';
 import { RoomOccupancySummary } from './components/RoomOccupancySummary';
-import { AlertsCenter } from './components/AlertsCenter';
-import { GeneralSettingsView } from './components/GeneralSettingsView';
 import { LoginView } from './components/LoginView';
-import { UsersView } from './components/UsersView';
 import { BrandLogo } from './components/BrandLogo';
-import { RoomModal } from './components/RoomModal';
-import { SpotlightModal } from './components/SpotlightModal';
+
+const OccupancyChart = lazy(() =>
+  import('./components/OccupancyChart').then((m) => ({ default: m.OccupancyChart }))
+);
+const AlertsCenter = lazy(() =>
+  import('./components/AlertsCenter').then((m) => ({ default: m.AlertsCenter }))
+);
+const GeneralSettingsView = lazy(() =>
+  import('./components/GeneralSettingsView').then((m) => ({ default: m.GeneralSettingsView }))
+);
+const UsersView = lazy(() =>
+  import('./components/UsersView').then((m) => ({ default: m.UsersView }))
+);
+const RoomModal = lazy(() =>
+  import('./components/RoomModal').then((m) => ({ default: m.RoomModal }))
+);
+const SpotlightModal = lazy(() =>
+  import('./components/SpotlightModal').then((m) => ({ default: m.SpotlightModal }))
+);
+
+function LazyViewFallback({ label = 'Memuat modul...' }: { label?: string }) {
+  return (
+    <div className="bg-surface-900/90 border border-slate-800 rounded-2xl p-6 flex items-center justify-center gap-2.5 text-xs text-slate-400">
+      <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+      <span>{label}</span>
+    </div>
+  );
+}
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -126,7 +148,7 @@ function HeaderIconTip({ label, children }: { label: string; children: ReactNode
       {children}
       <span
         role="tooltip"
-        className="theme-keep-dark pointer-events-none opacity-0 group-hover/htip:opacity-100 transition-opacity duration-150 absolute top-full right-0 mt-1.5 z-50 px-2.5 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap shadow-xl"
+        className="theme-keep-dark pointer-events-none opacity-0 group-hover/htip:opacity-100 transition-opacity duration-150 absolute top-full right-0 mt-1.5 z-[90] px-2.5 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap shadow-xl"
       >
         {label}
       </span>
@@ -778,17 +800,19 @@ export default function App() {
     }
   }, [minConfidence, showBelowThreshold, stabilizationLevel, modelBase, restrictedModelBase]);
 
-  // Preload Restricted Area model in the background if different from global model
+  // Preload Restricted Area model in the background if different from global model (after login)
   useEffect(() => {
+    if (!currentUser) return;
     const hasRestricted = rooms.some((r) => r.isRestrictedArea);
     if (!hasRestricted) return;
     if (restrictedModelBase !== modelBase) {
       loadPersonDetector(restrictedModelBase).catch(() => undefined);
     }
-  }, [rooms, restrictedModelBase, modelBase]);
+  }, [currentUser, rooms, restrictedModelBase, modelBase]);
 
-  // Load TensorFlow.js COCO-SSD model on startup or when modelBase changes
+  // Lazy-load TensorFlow.js COCO-SSD model only after login so initial page & login render instantly
   useEffect(() => {
+    if (!currentUser) return;
     let mounted = true;
     setDetectorStatus({ state: 'loading', backend: 'initializing', modelBase });
 
@@ -821,7 +845,7 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, [modelBase]);
+  }, [currentUser, modelBase]);
 
   // Poll RTSP Bridge server health
   useEffect(() => {
@@ -1879,7 +1903,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-surface-950 text-slate-100 flex flex-col relative">
-      <div className="am-shell relative z-10">
+      <div className="am-shell">
         {/* 88px Tactile Left Keypad Rail (UI Light & UI Dark Atmosphere) */}
         <aside className="am-keypad" aria-label="Navigasi Utama">
           <button
@@ -1984,7 +2008,7 @@ export default function App() {
             </div>
           </div>
 
-          <main className="relative z-10 flex-1 w-full space-y-5">
+          <main className="flex-1 w-full space-y-5">
         {/* Persistent Restricted Area Intrusion Banner (stays until Open View is clicked) */}
         {pendingPopupList.length > 0 && (
           <div className="bg-rose-950/65 border border-rose-500/80 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg shadow-rose-950/50">
@@ -2031,51 +2055,59 @@ export default function App() {
           </div>
         )}
 
-        {/* Alerts History & Evidence Snapshots */}
+        {/* Alerts History & Evidence Snapshots (Lazy Loaded) */}
         {activeTab === 'alerts' && (
-          <AlertsCenter
-            alerts={alerts}
-            onManualSendReport={handleManualSendReport}
-            onOpenRoomLiveView={handleOpenRoomLiveView}
-            onAcknowledgeAlert={(id) =>
-              setAlerts((prev) =>
-                prev.map((a) => (a.id === id ? { ...a, acknowledged: true } : a))
-              )
-            }
-            onAcknowledgeAll={() =>
-              setAlerts((prev) => prev.map((a) => ({ ...a, acknowledged: true })))
-            }
-            onClearAlerts={() => setAlerts([])}
-          />
+          <Suspense fallback={<LazyViewFallback label="Memuat riwayat peringatan..." />}>
+            <AlertsCenter
+              alerts={alerts}
+              onManualSendReport={handleManualSendReport}
+              onOpenRoomLiveView={handleOpenRoomLiveView}
+              onAcknowledgeAlert={(id) =>
+                setAlerts((prev) =>
+                  prev.map((a) => (a.id === id ? { ...a, acknowledged: true } : a))
+                )
+              }
+              onAcknowledgeAll={() =>
+                setAlerts((prev) => prev.map((a) => ({ ...a, acknowledged: true })))
+              }
+              onClearAlerts={() => setAlerts([])}
+            />
+          </Suspense>
         )}
 
-        {/* Users Management & Account View */}
-        {activeTab === 'users' && <UsersView currentUser={currentUser} />}
+        {/* Users Management & Account View (Lazy Loaded) */}
+        {activeTab === 'users' && (
+          <Suspense fallback={<LazyViewFallback label="Memuat manajemen user..." />}>
+            <UsersView currentUser={currentUser} />
+          </Suspense>
+        )}
 
-        {/* Setting View (includes Restricted Area controls, Alarm Sound, ONNX PPE Models, Telegram/WA report config, Branding & Backup) */}
+        {/* Setting View (Lazy Loaded: Restricted Area controls, Alarm Sound, ONNX PPE Models, Telegram/WA report config, Branding & Backup) */}
         {activeTab === 'settings' && canOpenSettings && (
-          <GeneralSettingsView
-            settings={generalSettings}
-            rooms={rooms}
-            alerts={alerts}
-            globalAlarmMuted={globalAlarmMuted}
-            restrictedModelBase={restrictedModelBase}
-            ppeStatus={ppeStatus}
-            onRefreshPpeStatus={refreshPpeStatus}
-            reportSettings={alertReportSettings}
-            onChangeReportSettings={setAlertReportSettings}
-            onChangeRestrictedModelBase={setRestrictedModelBase}
-            onToggleGlobalMute={() =>
-              setGlobalAlarmMuted((m) => {
-                if (!m) stopRestrictedAreaAlarm();
-                return !m;
-              })
-            }
-            onChange={setGeneralSettings}
-            onReset={() => setGeneralSettings({ ...DEFAULT_GENERAL_SETTINGS })}
-            onExportFullBackup={handleExportFullBackup}
-            onImportFullBackup={handleImportFullBackup}
-          />
+          <Suspense fallback={<LazyViewFallback label="Memuat halaman setting..." />}>
+            <GeneralSettingsView
+              settings={generalSettings}
+              rooms={rooms}
+              alerts={alerts}
+              globalAlarmMuted={globalAlarmMuted}
+              restrictedModelBase={restrictedModelBase}
+              ppeStatus={ppeStatus}
+              onRefreshPpeStatus={refreshPpeStatus}
+              reportSettings={alertReportSettings}
+              onChangeReportSettings={setAlertReportSettings}
+              onChangeRestrictedModelBase={setRestrictedModelBase}
+              onToggleGlobalMute={() =>
+                setGlobalAlarmMuted((m) => {
+                  if (!m) stopRestrictedAreaAlarm();
+                  return !m;
+                })
+              }
+              onChange={setGeneralSettings}
+              onReset={() => setGeneralSettings({ ...DEFAULT_GENERAL_SETTINGS })}
+              onExportFullBackup={handleExportFullBackup}
+              onImportFullBackup={handleImportFullBackup}
+            />
+          </Suspense>
         )}
 
         {/* Dashboard View: Overview KPI, Per-Room Summary, Real-Time Chart & Activity Log */}
@@ -2191,15 +2223,17 @@ export default function App() {
           onReorderRooms={handleReorderRooms}
         />
 
-        {/* Analytics Charts (Building + Per Room) */}
-        <OccupancyChart
-          history={history}
-          rooms={rooms}
-          telemetryMap={telemetryMap}
-          selectedRoomId={selectedChartRoomId}
-          generalSettings={generalSettings}
-          onSelectRoom={setSelectedChartRoomId}
-        />
+        {/* Analytics Charts (Building + Per Room — Lazy Loaded with Recharts chunk) */}
+        <Suspense fallback={<LazyViewFallback label="Memuat grafik tren okupansi..." />}>
+          <OccupancyChart
+            history={history}
+            rooms={rooms}
+            telemetryMap={telemetryMap}
+            selectedRoomId={selectedChartRoomId}
+            generalSettings={generalSettings}
+            onSelectRoom={setSelectedChartRoomId}
+          />
+        </Suspense>
 
         {/* Live Activity & Alert Log */}
         <section className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4">
@@ -2880,6 +2914,8 @@ export default function App() {
                       <img
                         src={popup.snapshotDataUrl}
                         alt={`Peringatan ${popup.roomName}`}
+                        loading="lazy"
+                        decoding="async"
                         className={`w-24 aspect-video rounded-lg object-cover border bg-black shrink-0 ${
                           isHelmetPopup
                             ? 'border-amber-500/40'
@@ -2958,28 +2994,36 @@ export default function App() {
         </div>
       )}
 
-      {/* Add/Edit Room Modal */}
-      <RoomModal
-        isOpen={modalOpen}
-        initialRoom={editingRoom}
-        globalThreshold={minConfidence}
-        restrictedDefaultModel={restrictedModelBase}
-        rtspHealth={rtspHealth}
-        onClose={() => setModalOpen(false)}
-        onSave={handleSaveRoom}
-      />
+      {/* Add/Edit Room Modal (Lazy Loaded on open) */}
+      {modalOpen && (
+        <Suspense fallback={null}>
+          <RoomModal
+            isOpen={modalOpen}
+            initialRoom={editingRoom}
+            globalThreshold={minConfidence}
+            restrictedDefaultModel={restrictedModelBase}
+            rtspHealth={rtspHealth}
+            onClose={() => setModalOpen(false)}
+            onSave={handleSaveRoom}
+          />
+        </Suspense>
+      )}
 
-      {/* Room Detail / Spotlight Modal */}
-      <SpotlightModal
-        room={inspectedRoom}
-        telemetry={inspectedRoom ? telemetryMap[inspectedRoom.id] : undefined}
-        globalThreshold={minConfidence}
-        onClose={() => setInspectedRoomId(null)}
-        onEdit={(r) => {
-          setEditingRoom(r);
-          setModalOpen(true);
-        }}
-      />
+      {/* Room Detail / Spotlight Modal (Lazy Loaded on open) */}
+      {inspectedRoom && (
+        <Suspense fallback={null}>
+          <SpotlightModal
+            room={inspectedRoom}
+            telemetry={telemetryMap[inspectedRoom.id]}
+            globalThreshold={minConfidence}
+            onClose={() => setInspectedRoomId(null)}
+            onEdit={(r) => {
+              setEditingRoom(r);
+              setModalOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

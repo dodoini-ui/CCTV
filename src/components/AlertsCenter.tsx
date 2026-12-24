@@ -191,6 +191,8 @@ export const AlertsCenter: React.FC<AlertsCenterProps> = ({
                       <img
                         src={alert.snapshotDataUrl}
                         alt={`Bukti ${alert.roomName}`}
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover"
                       />
                     </button>
@@ -372,6 +374,7 @@ export const AlertsCenter: React.FC<AlertsCenterProps> = ({
                 <img
                   src={zoomSnapshot.snapshotDataUrl}
                   alt={zoomSnapshot.roomName}
+                  decoding="async"
                   className="w-full max-h-[65vh] object-contain rounded"
                 />
               )}

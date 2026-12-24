@@ -567,7 +567,7 @@ const CompactTip: React.FC<{
     {children}
     <span
       role="tooltip"
-      className={`theme-keep-dark pointer-events-none opacity-0 group-hover/tip:opacity-100 transition-opacity duration-150 absolute top-full mt-1.5 z-30 px-2 py-1 rounded-lg border text-[10px] font-medium whitespace-nowrap shadow-xl ${
+      className={`theme-keep-dark pointer-events-none opacity-0 group-hover/tip:opacity-100 transition-opacity duration-150 absolute top-full mt-1.5 z-[90] px-2 py-1 rounded-lg border text-[10px] font-medium whitespace-nowrap shadow-xl ${
         align === 'left' ? 'left-0' : 'right-0'
       }`}
     >
@@ -970,8 +970,8 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
         }
         stream = await navigator.mediaDevices.getUserMedia({
           video: room.webcamDeviceId
-            ? { deviceId: { exact: room.webcamDeviceId }, width: { ideal: 640 }, height: { ideal: 360 } }
-            : { width: { ideal: 640 }, height: { ideal: 360 } },
+            ? { deviceId: { exact: room.webcamDeviceId }, width: { ideal: 960 }, height: { ideal: 540 } }
+            : { width: { ideal: 960 }, height: { ideal: 540 } },
           audio: false,
         });
         if (!active) {
@@ -1395,7 +1395,12 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
 
       if (reqPpe.length > 0) {
         if (ppeModelLoaded) {
-          const imgB64 = encodeFrameToJpegBase64(inputEl, srcW, srcH);
+          const imgB64 = encodeFrameToJpegBase64(
+            inputEl,
+            srcW,
+            srcH,
+            reqPpe.includes('glasses')
+          );
           if (imgB64) {
             const srvPpe = await detectPpeOnServerApi({
               imageBase64: imgB64,
@@ -2035,7 +2040,9 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
       }}
       onDragEnd={() => onDragEndCard?.()}
       className={`group flex flex-col bg-surface-900/95 border transition ${
-        videoWallMode ? 'h-full w-full rounded-none overflow-hidden' : 'rounded-2xl'
+        videoWallMode
+          ? 'h-full w-full rounded-none overflow-hidden'
+          : 'relative rounded-2xl hover:z-30 focus-within:z-30'
       } ${
         isDragging ? 'opacity-50 scale-[0.98]' : ''
       } ${
