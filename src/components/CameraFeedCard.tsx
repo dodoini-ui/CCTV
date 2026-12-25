@@ -1055,14 +1055,15 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     let controller: AbortController | null = null;
     let lastAiAt = 0;
     let lastFrameSeq = 0;
+    let nextOverrideDelayMs: number | null = null;
     let timerId: ReturnType<typeof setTimeout> | null = null;
 
-    // Deterministic per-camera startup stagger (120ms-620ms) so multiple cameras don't burst at t=0
+    // Deterministic per-camera startup stagger (250ms-1150ms) so multiple cameras never burst on initial load
     let idHash = 0;
     for (let i = 0; i < room.id.length; i++) {
       idHash = (idHash * 31 + room.id.charCodeAt(i)) >>> 0;
     }
-    const initialStaggerMs = 120 + (idHash % 500);
+    const initialStaggerMs = liveViewOpen ? 100 + (idHash % 250) : 400 + (idHash % 900);
 
     onTelemetry(room.id, {
       status: 'connecting',
@@ -1084,6 +1085,12 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
 
     const scheduleNextTick = () => {
       if (cancelled) return;
+      if (nextOverrideDelayMs !== null) {
+        const override = nextOverrideDelayMs;
+        nextOverrideDelayMs = null;
+        timerId = setTimeout(tick, override);
+        return;
+      }
       const visibleLive = liveViewOpen && isInViewRef.current;
       // When Live View is open AND visible in viewport -> smooth FPS; otherwise -> background AI interval only
       const nextDelayMs = visibleLive
@@ -1110,6 +1117,36 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
 
         // 204 No Content: camera hasn't produced a newer frame since lastFrameSeq (0 bytes transferred!)
         if (resp.status === 204) {
+          return;
+        }
+
+        // 202 Accepted: FFmpeg worker is handshaking in background (socket freed immediately, no 8.5s hang!)
+        if (resp.status === 202) {
+          onTelemetry(room.id, {
+            status: 'connecting',
+            statusMessage: 'Menghubungkan stream RTSP (handshake)...',
+          });
+          nextOverrideDelayMs = 1400;
+          return;
+        }
+
+        // 503 Service Unavailable with server-side backoff: camera is offline, wait calmly without storming FFmpeg
+        if (resp.status === 503) {
+          const retrySec = Number(resp.headers.get('Retry-After') || 5);
+          let errMsg = `Kamera tidak merespons (coba lagi ${retrySec} dtk)`;
+          try {
+            const data = await resp.json();
+            if (data?.error) errMsg = data.error;
+          } catch {
+            // ignore
+          }
+          onTelemetry(room.id, {
+            status: 'error',
+            statusMessage: errMsg,
+            personCount: 0,
+            detections: [],
+          });
+          nextOverrideDelayMs = Math.max(3000, retrySec * 1000);
           return;
         }
 

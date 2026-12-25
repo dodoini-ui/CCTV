@@ -846,40 +846,47 @@ export default function App() {
     }
   }, [currentUser, rooms, restrictedModelBase, modelBase]);
 
-  // Lazy-load TensorFlow.js COCO-SSD model only after login so initial page & login render instantly
+  // Lazy-load TensorFlow.js COCO-SSD model only AFTER login + initial dashboard paint settles
+  // Prevents 1.9MB TF.js + WebGL shader compilation from blocking First Paint & config hydration
   useEffect(() => {
     if (!currentUser) return;
     let mounted = true;
     setDetectorStatus({ state: 'loading', backend: 'initializing', modelBase });
 
-    loadPersonDetector(modelBase)
-      .then(({ backend, modelBase: loadedBase }) => {
-        if (!mounted) return;
-        setDetectorStatus({ state: 'ready', backend, modelBase: loadedBase });
-        setEvents((prev) => [
-          {
-            id: `sys-${Date.now()}`,
-            timestamp: Date.now(),
-            roomId: 'system',
-            roomName: 'AI Engine',
-            type: 'system',
-            message: `Model ${loadedBase === 'mobilenet_v2' ? 'Akurat (MobileNetV2)' : 'Ringan (Lite)'} · ${backend.toUpperCase()} siap. Hanya menghitung objek person.`,
-          },
-          ...prev.slice(0, 49),
-        ]);
-      })
-      .catch((err) => {
-        if (!mounted) return;
-        setDetectorStatus({
-          state: 'error',
-          backend: 'none',
-          modelBase,
-          error: err instanceof Error ? err.message : 'Gagal memuat model AI',
+    const startLoad = () => {
+      if (!mounted) return;
+      loadPersonDetector(modelBase)
+        .then(({ backend, modelBase: loadedBase }) => {
+          if (!mounted) return;
+          setDetectorStatus({ state: 'ready', backend, modelBase: loadedBase });
+          setEvents((prev) => [
+            {
+              id: `sys-${Date.now()}`,
+              timestamp: Date.now(),
+              roomId: 'system',
+              roomName: 'AI Engine',
+              type: 'system',
+              message: `Model ${loadedBase === 'mobilenet_v2' ? 'Akurat (MobileNetV2)' : 'Ringan (Lite)'} · ${backend.toUpperCase()} siap. Hanya menghitung objek person.`,
+            },
+            ...prev.slice(0, 49),
+          ]);
+        })
+        .catch((err) => {
+          if (!mounted) return;
+          setDetectorStatus({
+            state: 'error',
+            backend: 'none',
+            modelBase,
+            error: err instanceof Error ? err.message : 'Gagal memuat model AI',
+          });
         });
-      });
+    };
+
+    const deferTimer = setTimeout(startLoad, 650);
 
     return () => {
       mounted = false;
+      clearTimeout(deferTimer);
     };
   }, [currentUser, modelBase]);
 

@@ -282,6 +282,8 @@ const EOI = Buffer.from([0xff, 0xd9]);
  * - Idle workers are automatically stopped after 25 seconds of inactivity.
  */
 const workerPool = new Map();
+// Exponential failure backoff per camera URL to prevent FFmpeg respawn storms on offline/broken RTSP cameras
+const workerBackoff = new Map(); // url -> { failures, retryAfter, lastError }
 
 function isValidStreamUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
@@ -331,7 +333,7 @@ function getOrCreateWorker(url, fps = 3, width = 640) {
     '-hide_banner',
     '-loglevel',
     'error',
-    ...(url.startsWith('rtsp') ? ['-rtsp_transport', 'tcp'] : []),
+    ...(url.startsWith('rtsp') ? ['-rtsp_transport', 'tcp', '-rw_timeout', '7000000'] : []),
     '-fflags',
     'nobuffer+discardcorrupt',
     '-flags',
@@ -371,6 +373,10 @@ function getOrCreateWorker(url, fps = 3, width = 640) {
   let buffer = Buffer.alloc(0);
 
   proc.stdout.on('data', (chunk) => {
+    // Guard against runaway memory if a broken stream emits non-JPEG garbage
+    if (buffer.length > 4 * 1024 * 1024) {
+      buffer = Buffer.alloc(0);
+    }
     buffer = Buffer.concat([buffer, chunk]);
     while (true) {
       const start = buffer.indexOf(SOI);
@@ -390,6 +396,7 @@ function getOrCreateWorker(url, fps = 3, width = 640) {
       worker.frameSeq += 1;
       worker.updatedAt = Date.now();
       worker.lastError = null;
+      workerBackoff.delete(url);
 
       // Resolve any pending first-frame waiters
       if (worker.waiters.length > 0) {
@@ -427,8 +434,20 @@ function getOrCreateWorker(url, fps = 3, width = 640) {
 
   proc.on('close', (code) => {
     worker.exited = true;
+    const hadError = Boolean(worker.lastError) || (code !== 0 && code !== null);
     if (!worker.lastError && code !== 0 && code !== null) {
       worker.lastError = `Stream terputus (FFmpeg exit code ${code}).`;
+    }
+    // Apply exponential backoff (5s -> 10s -> 20s -> 30s) when a camera disconnects or fails handshake
+    if (hadError && !worker.stoppedManually) {
+      const prev = workerBackoff.get(url) || { failures: 0, retryAfter: 0, lastError: null };
+      const failures = Math.min(6, prev.failures + 1);
+      const delayMs = Math.min(30000, 5000 * Math.pow(2, failures - 1));
+      workerBackoff.set(url, {
+        failures,
+        retryAfter: Date.now() + delayMs,
+        lastError: worker.lastError || 'Kamera tidak merespons.',
+      });
     }
     if (workerPool.get(url) === worker) {
       stopWorker(url);
@@ -444,18 +463,31 @@ setInterval(() => {
   for (const [url, worker] of workerPool.entries()) {
     if (worker.subscribers.size === 0 && now - worker.lastAccessedAt > 25000) {
       console.log(`[RTSP Worker] Stopping idle camera worker: ${url.replace(/\/\/.*@/, '//***@')}`);
+      worker.stoppedManually = true;
       stopWorker(url);
     }
   }
 }, 8000);
 
 app.get('/api/health', (_req, res) => {
+  const now = Date.now();
+  let liveWorkers = 0;
+  let warmingWorkers = 0;
+  for (const w of workerPool.values()) {
+    if (w.latestFrame && now - w.updatedAt < 15000) liveWorkers += 1;
+    else warmingWorkers += 1;
+  }
+  const backoffCameras = Array.from(workerBackoff.values()).filter((b) => b.retryAfter > now).length;
   res.json({
     ok: true,
     port: PORT,
     ffmpegAvailable: Boolean(FFMPEG_BIN),
     ffmpegSource: FFMPEG_INFO.source,
     activeStreams: workerPool.size,
+    liveStreams: liveWorkers,
+    warmingStreams: warmingWorkers,
+    backoffCameras,
+    memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
     standaloneReady: existsSync(DIST_INDEX),
   });
 });
@@ -962,8 +994,13 @@ app.post('/api/ppe/detect', requireAuth, async (req, res) => {
  */
 app.post('/api/rtsp/stop', (req, res) => {
   const streamUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
-  if (streamUrl && workerPool.has(streamUrl)) {
-    stopWorker(streamUrl);
+  if (streamUrl) {
+    workerBackoff.delete(streamUrl);
+    if (workerPool.has(streamUrl)) {
+      const w = workerPool.get(streamUrl);
+      if (w) w.stoppedManually = true;
+      stopWorker(streamUrl);
+    }
   }
   res.json({ ok: true, activeStreams: workerPool.size });
 });
@@ -1074,19 +1111,47 @@ app.get('/api/rtsp/frame', async (req, res) => {
     return res.status(503).json({ error: 'FFmpeg tidak ditemukan untuk mendekode RTSP.' });
   }
 
+  // Prevent FFmpeg respawn storms: if this camera recently failed, return fast 503 during cooldown
+  const backoff = workerBackoff.get(streamUrl);
+  if (backoff && backoff.retryAfter > Date.now() && !workerPool.has(streamUrl)) {
+    const retryInSec = Math.max(1, Math.ceil((backoff.retryAfter - Date.now()) / 1000));
+    res.set({
+      'Cache-Control': 'no-store',
+      'Retry-After': String(retryInSec),
+      'Access-Control-Allow-Origin': '*',
+    });
+    return res.status(503).json({
+      backoff: true,
+      retryInSec,
+      error: `${backoff.lastError} (coba lagi dalam ${retryInSec} dtk)`,
+    });
+  }
+
   const worker = getOrCreateWorker(streamUrl, fps, width);
   worker.lastAccessedAt = Date.now();
 
   try {
     let frame = worker.latestFrame;
-    // Wait for first frame if worker just started or went stale
+    // Non-blocking warm-up: wait at most 1.2s for a brand-new FFmpeg handshake; if still connecting,
+    // immediately return 202 Accepted so the browser's HTTP socket is NEVER held pending for 8.5s!
     if (!frame || Date.now() - worker.updatedAt > 15000) {
       frame = await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           worker.waiters = worker.waiters.filter((w) => w.resolve !== resolve);
-          reject(new Error(worker.lastError || 'Timeout menunggu frame pertama dari kamera RTSP.'));
-        }, 8500);
+          resolve(null);
+        }, 1200);
         worker.waiters.push({ resolve, reject, timer });
+      });
+    }
+
+    if (!frame) {
+      res.set({
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+      });
+      return res.status(202).json({
+        warming: true,
+        message: 'Kamera RTSP sedang handshake di server...',
       });
     }
 
