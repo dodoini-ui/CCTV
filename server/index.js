@@ -333,7 +333,7 @@ function getOrCreateWorker(url, fps = 3, width = 640) {
     '-hide_banner',
     '-loglevel',
     'error',
-    ...(url.startsWith('rtsp') ? ['-rtsp_transport', 'tcp', '-rw_timeout', '7000000'] : []),
+    ...(url.startsWith('rtsp') ? ['-rtsp_transport', 'tcp', '-timeout', '7000000'] : []),
     '-fflags',
     'nobuffer+discardcorrupt',
     '-flags',
