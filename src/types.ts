@@ -25,6 +25,47 @@ export interface PersonBox {
   /** Modular PPE / APD compliance results for all selected required items */
   ppeWearing?: PpeItemId[];
   ppeMissing?: PpeItemId[];
+  /** Face Recognition match result when room.faceRecognitionEnabled is active */
+  faceMatch?: FaceMatchResult;
+}
+
+export interface FaceSample {
+  id: string;
+  thumbnailDataUrl: string;
+  source: 'upload' | 'cctv' | 'event';
+  engine?: string;
+  createdAt: number;
+}
+
+export interface FacePerson {
+  id: string;
+  name: string;
+  department: string;
+  notes: string;
+  createdAt: number;
+  updatedAt: number;
+  sampleCount: number;
+  samples: FaceSample[];
+}
+
+export interface FaceMatchResult {
+  personBoxId: number;
+  matched: boolean;
+  personId: string | null;
+  personName: string | null;
+  personDepartment?: string | null;
+  similarity: number;
+  faceCropDataUrl?: string;
+  faceBox?: [number, number, number, number];
+}
+
+export interface FaceEngineStatus {
+  engine: 'onnx' | 'builtin-hog';
+  onnxModelLoaded: boolean;
+  onnxMeta: { name: string; sizeMb: number; inputSize: number; loadedAt: number } | null;
+  registeredCount: number;
+  totalSamples: number;
+  defaultThreshold: number;
 }
 
 export type RestrictedScheduleMode = 'always' | 'scheduled';
@@ -106,6 +147,11 @@ export interface RoomConfig {
   ppeRequiredItems?: PpeItemId[];
   ppeAlertEnabled?: boolean;
   ppeConfidence?: number; // 0.25 - 0.80, default 0.40
+  /** Face Recognition & New/Unknown Face detection per camera */
+  faceRecognitionEnabled?: boolean;
+  faceAlertEnabled?: boolean;
+  faceSimilarityThreshold?: number;
+  faceAlertCooldownSec?: number;
 }
 
 export interface AlertDeliveryStatus {
@@ -124,10 +170,15 @@ export interface IntrusionAlertRecord {
   motionPercent?: number;
   snapshotDataUrl?: string;
   acknowledged: boolean;
-  kind: 'restricted' | 'motion' | 'helmet' | 'ppe' | 'capacity';
+  kind: 'restricted' | 'motion' | 'helmet' | 'ppe' | 'capacity' | 'new_face';
   message: string;
   missingPpeItems?: PpeItemId[];
   deliveryStatus?: AlertDeliveryStatus;
+  /** Cropped face image when kind === 'new_face' */
+  faceCropDataUrl?: string;
+  /** Set once an unknown face event has been registered to a person */
+  registeredPersonId?: string;
+  registeredPersonName?: string;
 }
 
 export interface RoomTelemetry {
@@ -152,6 +203,7 @@ export interface RoomTelemetry {
   ppeViolationCount?: number;
   ppeMissingSummary?: Partial<Record<PpeItemId, number>>;
   ppeEngineMode?: 'onnx-yolo' | 'fallback-color' | 'demo' | 'none';
+  faceMatches?: FaceMatchResult[];
   effectiveThreshold: number;
   sourceWidth: number;
   sourceHeight: number;

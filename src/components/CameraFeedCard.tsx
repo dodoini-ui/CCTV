@@ -24,11 +24,13 @@ import {
   ChevronDown,
   Pencil,
   HardHat,
+  ScanFace,
 } from 'lucide-react';
 import type {
   CameraSourceType,
   DetectionZone,
   DetectorModelBase,
+  FaceMatchResult,
   GeneralSettings,
   MotionBox,
   PersonBox,
@@ -49,6 +51,7 @@ import {
   getRoomRequiredPpe,
   PPE_ITEM_META,
 } from '../services/ppeApi';
+import { recognizeFacesOnServerApi } from '../services/faceApi';
 import { scheduleRtspFrameFetch } from '../services/rtspFrameScheduler';
 import { getOccupancyLevel, isRestrictedScheduleActive } from '../data/defaultRooms';
 import {
@@ -86,6 +89,7 @@ interface CameraFeedCardProps {
   onUpdateZone: (roomId: string, zone: DetectionZone) => void;
   onToggleRestricted: (roomId: string) => void;
   onToggleMotion: (roomId: string) => void;
+  onToggleFaceRec?: (roomId: string) => void;
   onUpdateRoomPpe: (roomId: string, items: PpeItemId[]) => void;
   onOpenPpeModelManager?: () => void;
   onTelemetry: (roomId: string, update: Partial<RoomTelemetry>) => void;
@@ -100,6 +104,13 @@ interface CameraFeedCardProps {
     missingCount: number;
     missingItems: PpeItemId[];
     maxConfidence: number;
+    snapshotDataUrl?: string;
+  }) => void;
+  onNewFaceAlert?: (payload: {
+    room: RoomConfig;
+    unknownCount: number;
+    maxConfidence: number;
+    faceCropDataUrl?: string;
     snapshotDataUrl?: string;
   }) => void;
   onToggleLiveView: (roomId: string) => void;
@@ -417,6 +428,16 @@ function drawPersonOverlay(
     ctx.lineTo(x + w, y + h - corner);
     ctx.stroke();
 
+    // Highlight face box if Face Recognition matched or detected a new face
+    if (det.faceMatch?.faceBox) {
+      const [fx, fy, fw, fh] = det.faceMatch.faceBox;
+      ctx.save();
+      ctx.strokeStyle = det.faceMatch.matched ? '#34d399' : '#a78bfa';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(offsetX + fx * scale, offsetY + fy * scale, fw * scale, fh * scale);
+      ctx.restore();
+    }
+
     let label: string;
     if (isIntrusion) {
       label = det.held
@@ -425,6 +446,10 @@ function drawPersonOverlay(
     } else if (isPpeMissing) {
       const missingTxt = missingPpe.map((i) => PPE_ITEM_META[i].shortLabel.toUpperCase()).join(', ');
       label = `TANPA ${missingTxt} #${index + 1}`;
+    } else if (det.faceMatch?.matched && det.faceMatch.personName) {
+      label = `${det.faceMatch.personName} · ${Math.round(det.faceMatch.similarity * 100)}%`;
+    } else if (det.faceMatch && !det.faceMatch.matched) {
+      label = `Wajah Baru #${index + 1}`;
     } else if (isPpeWearing) {
       const okTxt =
         wearingPpe.length === 1 && wearingPpe[0] === 'helmet' && det.helmetColor
@@ -604,11 +629,13 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
   onUpdateZone,
   onToggleRestricted,
   onToggleMotion,
+  onToggleFaceRec,
   onUpdateRoomPpe,
   onOpenPpeModelManager,
   onTelemetry,
   onIntrusionAlert,
   onPpeViolationAlert,
+  onNewFaceAlert,
   onToggleLiveView,
   onQuickSourceChange,
   onToggleEnabled,
@@ -958,6 +985,83 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
     [room, onPpeViolationAlert]
   );
 
+  const lastFaceCheckAtRef = useRef<number>(0);
+  const lastNewFaceAlertAtRef = useRef<number>(0);
+  const lastFaceMatchesRef = useRef<FaceMatchResult[]>([]);
+
+  const evaluateFacesForFrame = useCallback(
+    async (
+      detections: PersonBox[],
+      srcW: number,
+      srcH: number,
+      sourceForSnapshot: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | ImageBitmap | null,
+      rtspUrl?: string
+    ): Promise<{ persons: PersonBox[]; matches: FaceMatchResult[] }> => {
+      if (!room.faceRecognitionEnabled || detections.length === 0) {
+        lastFaceMatchesRef.current = [];
+        return { persons: detections, matches: [] };
+      }
+
+      const now = Date.now();
+      // Reuse recent face matches between throttled 2s server checks so labels stay smooth
+      if (now - lastFaceCheckAtRef.current < 2000 && lastFaceMatchesRef.current.length > 0) {
+        const byId = new Map(lastFaceMatchesRef.current.map((m) => [m.personBoxId, m]));
+        return {
+          persons: detections.map((p) => (byId.has(p.id) ? { ...p, faceMatch: byId.get(p.id) } : p)),
+          matches: lastFaceMatchesRef.current,
+        };
+      }
+
+      lastFaceCheckAtRef.current = now;
+      let imgB64: string | undefined;
+      if (!rtspUrl && sourceForSnapshot) {
+        imgB64 = encodeFrameToJpegBase64(sourceForSnapshot, srcW, srcH, false) || undefined;
+      }
+
+      const res = await recognizeFacesOnServerApi({
+        rtspUrl,
+        imageBase64: imgB64,
+        persons: detections.map((p) => ({ id: p.id, bbox: p.bbox })),
+        threshold: room.faceSimilarityThreshold,
+        srcW,
+        srcH,
+      });
+
+      if (!res.ok) {
+        return { persons: detections, matches: lastFaceMatchesRef.current };
+      }
+
+      lastFaceMatchesRef.current = res.matches;
+      const byId = new Map(res.matches.map((m) => [m.personBoxId, m]));
+      const enriched = detections.map((p) =>
+        byId.has(p.id) ? { ...p, faceMatch: byId.get(p.id) } : p
+      );
+
+      // Trigger New Face captured event when unknown face is detected (respecting cooldown)
+      const unknownMatches = res.matches.filter((m) => !m.matched && m.faceCropDataUrl);
+      if (unknownMatches.length > 0 && onNewFaceAlert && (room.faceAlertEnabled ?? true)) {
+        const cooldownMs = Math.max(8, Number(room.faceAlertCooldownSec) || 20) * 1000;
+        if (now - lastNewFaceAlertAtRef.current >= cooldownMs) {
+          lastNewFaceAlertAtRef.current = now;
+          const snapshotDataUrl = sourceForSnapshot
+            ? captureSnapshotWithBoxes(sourceForSnapshot, srcW, srcH, enriched, room.detectionZone)
+            : undefined;
+          const maxConfidence = Math.max(...enriched.map((d) => d.score), 0);
+          onNewFaceAlert({
+            room,
+            unknownCount: unknownMatches.length,
+            maxConfidence,
+            faceCropDataUrl: unknownMatches[0].faceCropDataUrl,
+            snapshotDataUrl,
+          });
+        }
+      }
+
+      return { persons: enriched, matches: res.matches };
+    },
+    [room, onNewFaceAlert]
+  );
+
   // Viewport-based IntersectionObserver so off-screen cameras throttle frame polling cleanly
   useEffect(() => {
     const el = cardRootRef.current;
@@ -1267,6 +1371,22 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
               }
             }
 
+            // Face Recognition check (RTSP zero-upload fast path)
+            let faceMatches: FaceMatchResult[] = [];
+            if (room.faceRecognitionEnabled && finalDetections.length > 0) {
+              const faceRes = await evaluateFacesForFrame(
+                finalDetections,
+                bitmap.width,
+                bitmap.height,
+                bitmap,
+                url
+              );
+              if (!cancelled) {
+                finalDetections = faceRes.persons;
+                faceMatches = faceRes.matches;
+              }
+            }
+
             // Restricted Area logic: when motion is ON -> strictly requires BOTH human similarity AND movement!
             const minBoxMotionPct = Math.max(
               2.0,
@@ -1293,6 +1413,7 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
               outsideZoneDetections: zonedAbove.outside,
               ignoredNonPersonCount: result.ignoredNonPersonCount,
               detections: finalDetections,
+              faceMatches,
               belowThresholdDetections: stabilized.belowThresholdDetections,
               motionDetected: needsMotionCheck ? motionRes.motionDetected : false,
               motionPercent: needsMotionCheck ? motionRes.motionPercent : 0,
@@ -1522,6 +1643,12 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
           if (helmetRes.missingCount > 0) ppeMissingSummary = { helmet: helmetRes.missingCount };
           ppeEngineMode = 'fallback-color';
         }
+      }
+
+      // Face Recognition check (Webcam / Upload)
+      if (room.faceRecognitionEnabled && finalDetections.length > 0) {
+        const faceRes = await evaluateFacesForFrame(finalDetections, srcW, srcH, inputEl);
+        finalDetections = faceRes.persons;
       }
 
       // Restricted Area logic: when motion is ON -> strictly requires BOTH human similarity AND movement!
@@ -2303,6 +2430,35 @@ const CameraFeedCardInner: React.FC<CameraFeedCardProps> = ({
               </div>
             )}
           </div>
+
+          {onToggleFaceRec && (
+            <CompactTip
+              label={
+                room.faceRecognitionEnabled
+                  ? 'Face Recognition: AKTIF (kenali wajah & deteksi wajah baru — klik untuk nonaktifkan)'
+                  : 'Aktifkan Face Recognition (Kenali Orang & Deteksi Wajah Baru)'
+              }
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setZoneMenuOpen(false);
+                  setPpeMenuOpen(false);
+                  onToggleFaceRec(room.id);
+                }}
+                className={`${
+                  compactHeader ? 'p-1.5' : 'px-2 py-1'
+                } rounded-lg text-[11px] font-medium flex items-center gap-1 border transition ${
+                  room.faceRecognitionEnabled
+                    ? 'bg-violet-500/20 text-violet-200 border-violet-500/50 hover:bg-violet-500/30'
+                    : 'bg-slate-800/90 text-slate-400 border-slate-700 hover:text-white hover:bg-slate-700'
+                }`}
+              >
+                <ScanFace className="w-3.5 h-3.5" />
+                {!compactHeader && <span>Face ID</span>}
+              </button>
+            </CompactTip>
+          )}
 
           <CompactTip
             label={

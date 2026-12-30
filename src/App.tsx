@@ -32,6 +32,7 @@ import {
   HardHat,
   LogOut,
   Loader2,
+  ScanFace,
 } from 'lucide-react';
 import type {
   ActivityEvent,
@@ -89,6 +90,14 @@ import {
   PPE_ITEM_META,
   type PpeEngineStatus,
 } from './services/ppeApi';
+import {
+  acknowledgeAllEventsApi,
+  bulkDeleteEventsApi,
+  clearEventsApi,
+  fetchEventsApi,
+  patchEventApi,
+  saveEventApi,
+} from './services/eventsApi';
 import { CameraFeedCard } from './components/CameraFeedCard';
 import { RoomOccupancySummary } from './components/RoomOccupancySummary';
 import { LoginView } from './components/LoginView';
@@ -99,6 +108,9 @@ const OccupancyChart = lazy(() =>
 );
 const AlertsCenter = lazy(() =>
   import('./components/AlertsCenter').then((m) => ({ default: m.AlertsCenter }))
+);
+const FaceRecognitionView = lazy(() =>
+  import('./components/FaceRecognitionView').then((m) => ({ default: m.FaceRecognitionView }))
 );
 const GeneralSettingsView = lazy(() =>
   import('./components/GeneralSettingsView').then((m) => ({ default: m.GeneralSettingsView }))
@@ -249,7 +261,8 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
 
   // Navigation, Theme, General Settings, On-Demand Live View, Video Wall, Grid Layout & Drag-and-Drop state
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'liveview' | 'alerts' | 'users' | 'settings'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'liveview' | 'faces' | 'alerts' | 'users' | 'settings'>('dashboard');
+  const [pendingRegisterFaceEvent, setPendingRegisterFaceEvent] = useState<IntrusionAlertRecord | null>(null);
   const [videoWallActive, setVideoWallActive] = useState<boolean>(false);
   const [videoWallFocusRoomId, setVideoWallFocusRoomId] = useState<string | null>(null);
   const videoWallContainerRef = useRef<HTMLDivElement | null>(null);
@@ -323,6 +336,10 @@ export default function App() {
   useEffect(() => {
     if (!currentUser) return;
     refreshPpeStatus();
+    // Hydrate persisted captured events (APD, New Face, Restricted Area, Motion, Capacity)
+    fetchEventsApi().then((res) => {
+      if (res.ok) setAlerts(res.events);
+    });
   }, [currentUser?.id, refreshPpeStatus]);
 
   useEffect(() => {
@@ -976,21 +993,20 @@ export default function App() {
             },
             ...ev.slice(0, 49),
           ]);
-          setAlerts((prevAlerts) => [
-            {
-              id: `cap-${roomId}-${Date.now()}`,
-              timestamp: Date.now(),
-              roomId,
-              roomName: room.name,
-              floor: room.floor,
-              personCount: nextCount,
-              maxConfidence: merged.avgConfidence,
-              acknowledged: false,
-              kind: 'capacity',
-              message: capMsg,
-            },
-            ...prevAlerts.slice(0, 99),
-          ]);
+          const capRecord: IntrusionAlertRecord = {
+            id: `cap-${roomId}-${Date.now()}`,
+            timestamp: Date.now(),
+            roomId,
+            roomName: room.name,
+            floor: room.floor,
+            personCount: nextCount,
+            maxConfidence: merged.avgConfidence,
+            acknowledged: false,
+            kind: 'capacity',
+            message: capMsg,
+          };
+          setAlerts((prevAlerts) => [capRecord, ...prevAlerts.slice(0, 599)]);
+          saveEventApi(capRecord).catch(() => undefined);
         } else if (!isFull && wasFull) {
           prevOverCapRef.current[roomId] = false;
           setEvents((ev) => [
@@ -1126,7 +1142,8 @@ export default function App() {
         message: msg,
       };
 
-      setAlerts((prev) => [record, ...prev.slice(0, 99)]);
+      setAlerts((prev) => [record, ...prev.slice(0, 599)]);
+      saveEventApi(record).catch(() => undefined);
 
       // Pin persistent popup on dashboard until operator explicitly clicks "Open View"
       setPendingPopups((prev) => ({
@@ -1172,6 +1189,7 @@ export default function App() {
                 : a
             )
           );
+          patchEventApi(record.id, { deliveryStatus: res.results }).catch(() => undefined);
         });
       }
     },
@@ -1208,7 +1226,8 @@ export default function App() {
         message: msg,
       };
 
-      setAlerts((prev) => [record, ...prev.slice(0, 99)]);
+      setAlerts((prev) => [record, ...prev.slice(0, 599)]);
+      saveEventApi(record).catch(() => undefined);
 
       setPendingPopups((prev) => ({
         ...prev,
@@ -1253,6 +1272,7 @@ export default function App() {
                 : a
             )
           );
+          patchEventApi(record.id, { deliveryStatus: res.results }).catch(() => undefined);
         });
       }
     },
@@ -1289,6 +1309,113 @@ export default function App() {
             : a
         )
       );
+      patchEventApi(alert.id, { deliveryStatus: { [channel]: fallbackStatus } }).catch(
+        () => undefined
+      );
+    },
+    []
+  );
+
+  const handleNewFaceAlert = useCallback(
+    (payload: {
+      room: RoomConfig;
+      unknownCount: number;
+      maxConfidence: number;
+      faceCropDataUrl?: string;
+      snapshotDataUrl?: string;
+    }) => {
+      const { room, unknownCount, maxConfidence, faceCropDataUrl, snapshotDataUrl } = payload;
+      const now = Date.now();
+      const msg = `Wajah baru (belum terdaftar) terdeteksi di ${room.name} (${unknownCount} wajah). Klik "Daftarkan Wajah" untuk menyimpan ke database.`;
+      const record: IntrusionAlertRecord = {
+        id: `face-${room.id}-${now}`,
+        timestamp: now,
+        roomId: room.id,
+        roomName: room.name,
+        floor: room.floor,
+        personCount: unknownCount,
+        maxConfidence,
+        faceCropDataUrl,
+        snapshotDataUrl,
+        acknowledged: false,
+        kind: 'new_face',
+        message: msg,
+      };
+      setAlerts((prev) => [record, ...prev.slice(0, 599)]);
+      saveEventApi(record).catch(() => undefined);
+      setEvents((ev) => [
+        {
+          id: `ev-face-${room.id}-${now}`,
+          timestamp: now,
+          roomId: room.id,
+          roomName: room.name,
+          type: 'alert',
+          message: msg,
+          personCount: unknownCount,
+          capacity: room.capacity,
+        },
+        ...ev.slice(0, 49),
+      ]);
+    },
+    []
+  );
+
+  const handleToggleFaceRec = useCallback((roomId: string) => {
+    setRooms((prev) =>
+      prev.map((r) =>
+        r.id === roomId
+          ? {
+              ...r,
+              faceRecognitionEnabled: !r.faceRecognitionEnabled,
+              faceAlertEnabled: r.faceAlertEnabled ?? true,
+              faceAlertCooldownSec: r.faceAlertCooldownSec ?? 20,
+            }
+          : r
+      )
+    );
+  }, []);
+
+  const handleDeleteSelectedAlerts = useCallback(async (ids: string[]) => {
+    if (!ids.length) return;
+    const idSet = new Set(ids);
+    setAlerts((prev) => prev.filter((a) => !idSet.has(a.id)));
+    await bulkDeleteEventsApi(ids);
+  }, []);
+
+  const handleClearAllAlerts = useCallback(async () => {
+    setAlerts([]);
+    await clearEventsApi();
+  }, []);
+
+  const handleAcknowledgeAlert = useCallback((id: string) => {
+    setAlerts((prev) => prev.map((a) => (a.id === id ? { ...a, acknowledged: true } : a)));
+    patchEventApi(id, { acknowledged: true }).catch(() => undefined);
+  }, []);
+
+  const handleAcknowledgeAllAlerts = useCallback(() => {
+    setAlerts((prev) => prev.map((a) => ({ ...a, acknowledged: true })));
+    acknowledgeAllEventsApi().catch(() => undefined);
+  }, []);
+
+  const handleEventFaceRegistered = useCallback(
+    (eventId: string, personId: string, personName: string) => {
+      setAlerts((prev) =>
+        prev.map((a) =>
+          a.id === eventId
+            ? {
+                ...a,
+                acknowledged: true,
+                registeredPersonId: personId,
+                registeredPersonName: personName,
+              }
+            : a
+        )
+      );
+      patchEventApi(eventId, {
+        acknowledged: true,
+        registeredPersonId: personId,
+        registeredPersonName: personName,
+      }).catch(() => undefined);
     },
     []
   );
@@ -1576,6 +1703,11 @@ export default function App() {
     [alerts]
   );
 
+  const unregisteredNewFacesCount = useMemo(
+    () => alerts.filter((a) => a.kind === 'new_face' && !a.registeredPersonId).length,
+    [alerts]
+  );
+
   const openLiveCount = useMemo(
     () => rooms.filter((r) => Boolean(openLiveViewIds[r.id])).length,
     [rooms, openLiveViewIds]
@@ -1788,6 +1920,8 @@ export default function App() {
       ? generalSettings.navDashboardLabel || 'Dashboard'
       : activeTab === 'liveview'
       ? generalSettings.navLiveViewLabel || 'Live View'
+      : activeTab === 'faces'
+      ? 'Face Recognition'
       : activeTab === 'alerts'
       ? generalSettings.navAlertsLabel || 'Peringatan'
       : activeTab === 'users'
@@ -1982,6 +2116,18 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setActiveTab('faces')}
+              className={`am-navkey ${activeTab === 'faces' ? 'is-on' : ''}`}
+            >
+              <ScanFace className="w-5 h-5" />
+              <span>Face ID</span>
+              {unregisteredNewFacesCount > 0 && (
+                <span className="am-navkey__badge">{unregisteredNewFacesCount}</span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setActiveTab('alerts')}
               className={`am-navkey ${activeTab === 'alerts' ? 'is-on' : ''}`}
             >
@@ -2098,22 +2244,39 @@ export default function App() {
           </div>
         )}
 
+        {/* Face Recognition Menu (Lazy Loaded) */}
+        {activeTab === 'faces' && (
+          <Suspense fallback={<LazyViewFallback label="Memuat modul Face Recognition..." />}>
+            <FaceRecognitionView
+              rooms={rooms}
+              alerts={alerts}
+              canEdit={canManageRooms}
+              onToggleRoomFaceRec={handleToggleFaceRec}
+              onOpenRoomLiveView={handleOpenRoomLiveView}
+              onDeleteEvents={handleDeleteSelectedAlerts}
+              onEventRegistered={handleEventFaceRegistered}
+              initialEventToRegister={pendingRegisterFaceEvent}
+              onClearInitialEvent={() => setPendingRegisterFaceEvent(null)}
+            />
+          </Suspense>
+        )}
+
         {/* Alerts History & Evidence Snapshots (Lazy Loaded) */}
         {activeTab === 'alerts' && (
           <Suspense fallback={<LazyViewFallback label="Memuat riwayat peringatan..." />}>
             <AlertsCenter
               alerts={alerts}
+              canDelete={canManageRooms}
               onManualSendReport={handleManualSendReport}
               onOpenRoomLiveView={handleOpenRoomLiveView}
-              onAcknowledgeAlert={(id) =>
-                setAlerts((prev) =>
-                  prev.map((a) => (a.id === id ? { ...a, acknowledged: true } : a))
-                )
-              }
-              onAcknowledgeAll={() =>
-                setAlerts((prev) => prev.map((a) => ({ ...a, acknowledged: true })))
-              }
-              onClearAlerts={() => setAlerts([])}
+              onRegisterFaceFromEvent={(ev) => {
+                setPendingRegisterFaceEvent(ev);
+                setActiveTab('faces');
+              }}
+              onAcknowledgeAlert={handleAcknowledgeAlert}
+              onAcknowledgeAll={handleAcknowledgeAllAlerts}
+              onDeleteSelectedAlerts={handleDeleteSelectedAlerts}
+              onClearAlerts={handleClearAllAlerts}
             />
           </Suspense>
         )}
@@ -2865,11 +3028,13 @@ export default function App() {
                           onUpdateZone={handleUpdateZone}
                           onToggleRestricted={handleToggleRestricted}
                           onToggleMotion={handleToggleMotion}
+                          onToggleFaceRec={canManageRooms ? handleToggleFaceRec : undefined}
                           onUpdateRoomPpe={handleUpdateRoomPpe}
                           onOpenPpeModelManager={() => setActiveTab(canOpenSettings ? 'settings' : 'alerts')}
                           onTelemetry={handleTelemetry}
                           onIntrusionAlert={handleIntrusionAlert}
                           onPpeViolationAlert={handlePpeViolationAlert}
+                          onNewFaceAlert={handleNewFaceAlert}
                           onToggleLiveView={handleToggleLiveView}
                           onQuickSourceChange={handleQuickSourceChange}
                           onToggleEnabled={handleToggleEnabled}

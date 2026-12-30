@@ -7,6 +7,7 @@ import { homedir, networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { createPpeEngine, PPE_MODEL_PRESETS } from './ppeEngine.js';
+import { createFaceEngine } from './faceEngine.js';
 
 // Works cleanly in both native ESM (`node server/index.js`) and esbuild CJS (`server.cjs`)
 const ENTRY_DIR = process.env.ROOMSIGHT_APP_DIR
@@ -66,6 +67,8 @@ const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
 const GLOBAL_CONFIG_FILE = path.join(DATA_DIR, 'global-config.json');
 const USER_PREFS_FILE = path.join(DATA_DIR, 'user-prefs.json');
+const EVENTS_FILE = path.join(DATA_DIR, 'events.json');
+const MAX_STORED_EVENTS = 600;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 mkdirSync(DATA_DIR, { recursive: true });
@@ -192,12 +195,36 @@ function saveUserPrefs(prefsMap) {
   writeFileSync(USER_PREFS_FILE, JSON.stringify(prefsMap, null, 2), 'utf8');
 }
 
+function loadEventsStore() {
+  try {
+    if (existsSync(EVENTS_FILE)) {
+      const parsed = JSON.parse(readFileSync(EVENTS_FILE, 'utf8'));
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function saveEventsStore(list) {
+  try {
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(EVENTS_FILE, JSON.stringify(list, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('[Events Store] Failed to save events:', err instanceof Error ? err.message : err);
+  }
+}
+
 let usersStore = loadUsers();
 let sessionsStore = loadSessions();
 let globalConfigStore = loadGlobalConfig();
 let userPrefsStore = loadUserPrefs();
+let eventsStore = loadEventsStore();
 const ppeEngine = createPpeEngine(DATA_DIR);
 ppeEngine.init().catch(() => undefined);
+const faceEngine = createFaceEngine(DATA_DIR);
+faceEngine.init().catch(() => undefined);
 
 function extractToken(req) {
   const auth = req.headers.authorization;
@@ -989,6 +1016,340 @@ app.post('/api/ppe/detect', requireAuth, async (req, res) => {
   }
 });
 
+// ============================================================================
+// Persistent Captured Events Store (APD, New Face, Restricted Area, Motion, Capacity)
+// ============================================================================
+app.get('/api/events', requireAuth, (req, res) => {
+  const kindFilter = typeof req.query.kind === 'string' ? req.query.kind.trim() : '';
+  const list = kindFilter
+    ? eventsStore.filter((e) => e.kind === kindFilter)
+    : eventsStore;
+  return res.json({ ok: true, events: list });
+});
+
+app.post('/api/events', requireAuth, (req, res) => {
+  const ev = req.body && typeof req.body === 'object' ? req.body : null;
+  if (!ev || !ev.id || !ev.roomId) {
+    return res.status(400).json({ ok: false, error: 'Data event tidak valid.' });
+  }
+  const existingIdx = eventsStore.findIndex((item) => item.id === ev.id);
+  if (existingIdx !== -1) {
+    eventsStore[existingIdx] = { ...eventsStore[existingIdx], ...ev };
+  } else {
+    eventsStore.unshift(ev);
+    if (eventsStore.length > MAX_STORED_EVENTS) {
+      eventsStore = eventsStore.slice(0, MAX_STORED_EVENTS);
+    }
+  }
+  saveEventsStore(eventsStore);
+  return res.status(201).json({ ok: true, event: ev });
+});
+
+app.post('/api/events/acknowledge-all', requireAuth, (_req, res) => {
+  eventsStore = eventsStore.map((e) => ({ ...e, acknowledged: true }));
+  saveEventsStore(eventsStore);
+  return res.json({ ok: true, count: eventsStore.length });
+});
+
+app.post('/api/events/bulk-delete', requireAuth, (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat menghapus event.' });
+  }
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter((id) => typeof id === 'string') : [];
+  if (ids.length === 0) {
+    return res.status(400).json({ ok: false, error: 'Pilih minimal 1 event untuk dihapus.' });
+  }
+  const idSet = new Set(ids);
+  const before = eventsStore.length;
+  eventsStore = eventsStore.filter((e) => !idSet.has(e.id));
+  const deletedCount = before - eventsStore.length;
+  saveEventsStore(eventsStore);
+  return res.json({ ok: true, deletedCount, remaining: eventsStore.length });
+});
+
+app.patch('/api/events/:id', requireAuth, (req, res) => {
+  const target = eventsStore.find((e) => e.id === req.params.id);
+  if (!target) {
+    return res.status(404).json({ ok: false, error: 'Event tidak ditemukan.' });
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  if (typeof body.acknowledged === 'boolean') target.acknowledged = body.acknowledged;
+  if (body.deliveryStatus && typeof body.deliveryStatus === 'object') {
+    target.deliveryStatus = { ...(target.deliveryStatus || {}), ...body.deliveryStatus };
+  }
+  if (typeof body.registeredPersonId === 'string') target.registeredPersonId = body.registeredPersonId;
+  if (typeof body.registeredPersonName === 'string') target.registeredPersonName = body.registeredPersonName;
+  saveEventsStore(eventsStore);
+  return res.json({ ok: true, event: target });
+});
+
+app.delete('/api/events/:id', requireAuth, (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat menghapus event.' });
+  }
+  const idx = eventsStore.findIndex((e) => e.id === req.params.id);
+  if (idx === -1) {
+    return res.status(404).json({ ok: false, error: 'Event tidak ditemukan.' });
+  }
+  eventsStore.splice(idx, 1);
+  saveEventsStore(eventsStore);
+  return res.json({ ok: true, remaining: eventsStore.length });
+});
+
+app.delete('/api/events', requireAuth, (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat menghapus event.' });
+  }
+  const kindFilter = typeof req.query.kind === 'string' ? req.query.kind.trim() : '';
+  if (kindFilter) {
+    eventsStore = eventsStore.filter((e) => e.kind !== kindFilter);
+  } else {
+    eventsStore = [];
+  }
+  saveEventsStore(eventsStore);
+  return res.json({ ok: true, remaining: eventsStore.length });
+});
+
+// ============================================================================
+// Server-Side Face Recognition Engine Endpoints
+// ============================================================================
+async function resolveJpegBufferFromRequest(body) {
+  const { rtspUrl, imageBase64 } = body || {};
+  if (typeof imageBase64 === 'string' && imageBase64.length > 32) {
+    const clean = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+    return Buffer.from(clean, 'base64');
+  }
+  if (typeof rtspUrl === 'string' && rtspUrl.trim()) {
+    const worker = workerPool.get(rtspUrl.trim());
+    if (worker && worker.latestFrame) {
+      return worker.latestFrame;
+    }
+  }
+  return null;
+}
+
+app.get('/api/faces/status', requireAuth, (_req, res) => {
+  return res.json({ ok: true, ...faceEngine.getStatus() });
+});
+
+app.get('/api/faces/persons', requireAuth, (_req, res) => {
+  return res.json({ ok: true, persons: faceEngine.listPersons(), status: faceEngine.getStatus() });
+});
+
+app.post('/api/faces/persons', requireAuth, async (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat mendaftarkan wajah.' });
+  }
+  try {
+    const { name, department, notes, cropBox, srcW, srcH, isPersonBox, source, eventId } = req.body || {};
+    const jpegBuffer = await resolveJpegBufferFromRequest(req.body);
+    if (!jpegBuffer) {
+      return res.status(400).json({ ok: false, error: 'Foto wajah atau frame CCTV tidak tersedia.' });
+    }
+    const person = await faceEngine.registerPerson({
+      name,
+      department,
+      notes,
+      jpegBuffer,
+      cropBox,
+      srcW: Number(srcW) || 0,
+      srcH: Number(srcH) || 0,
+      isPersonBox: Boolean(isPersonBox),
+      source: source || 'upload',
+    });
+
+    // If registered directly from a captured new_face event, mark that event as registered
+    if (typeof eventId === 'string' && eventId) {
+      const ev = eventsStore.find((e) => e.id === eventId);
+      if (ev) {
+        ev.registeredPersonId = person.id;
+        ev.registeredPersonName = person.name;
+        ev.acknowledged = true;
+        saveEventsStore(eventsStore);
+      }
+    }
+
+    return res.status(201).json({ ok: true, person, status: faceEngine.getStatus() });
+  } catch (err) {
+    return res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Gagal mendaftarkan wajah.',
+    });
+  }
+});
+
+app.patch('/api/faces/persons/:id', requireAuth, (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat mengubah data wajah.' });
+  }
+  try {
+    const person = faceEngine.updatePerson(req.params.id, req.body || {});
+    return res.json({ ok: true, person });
+  } catch (err) {
+    return res.status(404).json({ ok: false, error: err instanceof Error ? err.message : 'Gagal memperbarui data.' });
+  }
+});
+
+app.post('/api/faces/persons/:id/samples', requireAuth, async (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat menambah sample wajah.' });
+  }
+  try {
+    const { cropBox, srcW, srcH, isPersonBox, source, eventId } = req.body || {};
+    const jpegBuffer = await resolveJpegBufferFromRequest(req.body);
+    if (!jpegBuffer) {
+      return res.status(400).json({ ok: false, error: 'Foto wajah atau frame CCTV tidak tersedia.' });
+    }
+    const person = await faceEngine.addSampleToPerson(req.params.id, {
+      jpegBuffer,
+      cropBox,
+      srcW: Number(srcW) || 0,
+      srcH: Number(srcH) || 0,
+      isPersonBox: Boolean(isPersonBox),
+      source: source || 'upload',
+    });
+
+    if (typeof eventId === 'string' && eventId) {
+      const ev = eventsStore.find((e) => e.id === eventId);
+      if (ev) {
+        ev.registeredPersonId = person.id;
+        ev.registeredPersonName = person.name;
+        ev.acknowledged = true;
+        saveEventsStore(eventsStore);
+      }
+    }
+
+    return res.json({ ok: true, person, status: faceEngine.getStatus() });
+  } catch (err) {
+    return res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Gagal menambah sample wajah.',
+    });
+  }
+});
+
+app.delete('/api/faces/persons/:id/samples/:sampleId', requireAuth, (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat menghapus sample.' });
+  }
+  try {
+    const person = faceEngine.deleteSample(req.params.id, req.params.sampleId);
+    return res.json({ ok: true, person, status: faceEngine.getStatus() });
+  } catch (err) {
+    return res.status(404).json({ ok: false, error: err instanceof Error ? err.message : 'Sample tidak ditemukan.' });
+  }
+});
+
+app.delete('/api/faces/persons/:id', requireAuth, (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat menghapus data wajah.' });
+  }
+  const ok = faceEngine.deletePerson(req.params.id);
+  if (!ok) {
+    return res.status(404).json({ ok: false, error: 'Data orang tidak ditemukan.' });
+  }
+  return res.json({ ok: true, status: faceEngine.getStatus() });
+});
+
+app.post('/api/faces/recognize', requireAuth, async (req, res) => {
+  try {
+    const { persons = [], threshold, srcW = 0, srcH = 0 } = req.body || {};
+    const jpegBuffer = await resolveJpegBufferFromRequest(req.body);
+    if (!jpegBuffer) {
+      return res.status(400).json({ ok: false, matches: [], error: 'Frame gambar belum tersedia.' });
+    }
+    const result = await faceEngine.recognizePersonsInJpeg(jpegBuffer, {
+      persons: Array.isArray(persons) ? persons : [],
+      threshold: typeof threshold === 'number' ? threshold : undefined,
+      targetSrcW: Number(srcW) || 0,
+      targetSrcH: Number(srcH) || 0,
+    });
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      matches: [],
+      error: err instanceof Error ? err.message : 'Gagal menjalankan pengenalan wajah.',
+    });
+  }
+});
+
+app.post('/api/faces/capture-preview', requireAuth, async (req, res) => {
+  const rtspUrl = typeof req.body?.rtspUrl === 'string' ? req.body.rtspUrl.trim() : '';
+  if (!isValidStreamUrl(rtspUrl)) {
+    return res.status(400).json({ ok: false, error: 'URL RTSP/stream kamera tidak valid.' });
+  }
+  if (!FFMPEG_BIN) {
+    return res.status(503).json({ ok: false, error: 'FFmpeg tidak tersedia di server.' });
+  }
+
+  const existing = workerPool.get(rtspUrl);
+  if (existing && existing.latestFrame && Date.now() - existing.updatedAt < 10000) {
+    existing.lastAccessedAt = Date.now();
+    return res.json({
+      ok: true,
+      imageDataUrl: `data:image/jpeg;base64,${existing.latestFrame.toString('base64')}`,
+    });
+  }
+
+  const worker = getOrCreateWorker(rtspUrl, 3, 640);
+  worker.lastAccessedAt = Date.now();
+  try {
+    const frame = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        worker.waiters = worker.waiters.filter((w) => w.resolve !== resolve);
+        resolve(null);
+      }, 6500);
+      worker.waiters.push({ resolve, reject, timer });
+    });
+    if (!frame) {
+      return res.status(504).json({ ok: false, error: 'Timeout mengambil frame dari kamera CCTV.' });
+    }
+    return res.json({
+      ok: true,
+      imageDataUrl: `data:image/jpeg;base64,${frame.toString('base64')}`,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Gagal capture dari kamera CCTV.',
+    });
+  }
+});
+
+app.post(
+  '/api/faces/upload-model',
+  requireAuth,
+  express.raw({ type: 'application/octet-stream', limit: '220mb' }),
+  async (req, res) => {
+    if (req.authUser.role === 'viewer') {
+      return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat mengunggah model AI.' });
+    }
+    try {
+      const buf = req.body;
+      if (!Buffer.isBuffer(buf) || buf.length < 1024) {
+        return res.status(400).json({ ok: false, error: 'File model ONNX tidak valid.' });
+      }
+      const rawName = decodeURIComponent(String(req.headers['x-model-name'] || 'face_recognition.onnx'));
+      const meta = await faceEngine.saveUploadedOnnxModel(buf, rawName);
+      return res.json({ ok: true, meta, status: faceEngine.getStatus() });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal memuat model Face Recognition ONNX.',
+      });
+    }
+  }
+);
+
+app.delete('/api/faces/model', requireAuth, (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat menghapus model AI.' });
+  }
+  faceEngine.removeOnnxModel();
+  return res.json({ ok: true, status: faceEngine.getStatus() });
+});
+
 /**
  * Stop an active RTSP worker immediately when a room camera is paused/deleted.
  */
@@ -1482,13 +1843,21 @@ app.post('/api/alerts/send-report', async (req, res) => {
         ? `${Math.round(alert.maxConfidence * 100)}%`
         : '-';
     const isHelmetAlert = alert.kind === 'helmet' || alert.kind === 'ppe';
+    const isNewFaceAlert = alert.kind === 'new_face';
     const missingLabel =
       Array.isArray(alert.missingPpeItems) && alert.missingPpeItems.length > 0
         ? alert.missingPpeItems.join(', ').toUpperCase()
         : 'HELM KERJA';
     const caption =
       alert.caption ||
-      (isHelmetAlert
+      (isNewFaceAlert
+        ? [
+            '👤 DETEKSI WAJAH BARU (BELUM TERDAFTAR)',
+            `Lokasi: ${alert.roomName || 'Kamera CCTV'}${alert.floor ? ` (${alert.floor})` : ''}`,
+            `Keterangan: ${alert.message || 'Wajah belum terdaftar terdeteksi di kamera.'}`,
+            `Waktu: ${timeStr}`,
+          ].join('\n')
+        : isHelmetAlert
         ? [
             '🦺 PERINGATAN WAJIB APD / K3',
             `Lokasi: ${alert.roomName || 'Area Wajib APD'}${alert.floor ? ` (${alert.floor})` : ''}`,
