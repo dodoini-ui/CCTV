@@ -249,7 +249,54 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  width: 100%;
+}
+
+/* Compact Server CPU / RAM / Disk Mini Monitor Box in Left Rail */
+.am-sysbox {
+  width: 68px;
+  padding: 7px 7px 6px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+html[data-theme='atmosphere'] .am-sysbox {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(100, 116, 139, 0.25);
+}
+.am-sysbox__row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.am-sysbox__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  color: #cbd5e1;
+}
+html[data-theme='atmosphere'] .am-sysbox__head {
+  color: #334155;
+}
+.am-sysbox__track {
+  width: 100%;
+  height: 3.5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  overflow: hidden;
+}
+.am-sysbox__fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.4s ease;
 }
 
 /* Tactile 72x64 Keycap Navigation Buttons */
@@ -425,6 +472,9 @@
   }
 
   .am-keypad-logo {
+    display: none;
+  }
+  .am-sysbox {
     display: none;
   }
 }

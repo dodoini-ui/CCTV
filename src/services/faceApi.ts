@@ -11,12 +11,33 @@ function authHeaders(extra: Record<string, string> = {}): Record<string, string>
 
 export const INITIAL_FACE_STATUS: FaceEngineStatus = {
   engine: 'builtin-hog',
+  detectorLoaded: false,
+  detectorName: null,
   onnxModelLoaded: false,
   onnxMeta: null,
+  downloadState: { status: 'idle', step: '', error: null },
   registeredCount: 0,
   totalSamples: 0,
-  defaultThreshold: 0.78,
+  defaultThreshold: 0.44,
 };
+
+export async function downloadDefaultFaceModelsApi(): Promise<{
+  ok: boolean;
+  status?: FaceEngineStatus;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/faces/download-models', {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) return { ok: false, error: data.error || `HTTP ${res.status}` };
+    return { ok: true, status: data.status };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Gagal memulai unduhan.' };
+  }
+}
 
 export async function fetchFacePersonsApi(): Promise<{
   ok: boolean;

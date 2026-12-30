@@ -2,8 +2,8 @@ import express from 'express';
 import cors from 'cors';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { homedir, networkInterfaces } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, statfsSync, statSync, writeFileSync } from 'node:fs';
+import { cpus, freemem, homedir, networkInterfaces, totalmem } from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { createPpeEngine, PPE_MODEL_PRESETS } from './ppeEngine.js';
@@ -496,6 +496,78 @@ setInterval(() => {
   }
 }, 8000);
 
+// Lightweight real-time Server CPU / Memory / Disk sampler (zero external dependencies)
+function snapshotCpuTotals() {
+  const list = cpus();
+  let idle = 0;
+  let total = 0;
+  for (const c of list) {
+    idle += c.times.idle;
+    total += c.times.user + c.times.nice + c.times.sys + c.times.idle + c.times.irq;
+  }
+  return { idle, total };
+}
+
+let prevCpuSnap = snapshotCpuTotals();
+let latestCpuPercent = 0;
+
+setInterval(() => {
+  const cur = snapshotCpuTotals();
+  const dTotal = cur.total - prevCpuSnap.total;
+  const dIdle = cur.idle - prevCpuSnap.idle;
+  prevCpuSnap = cur;
+  if (dTotal > 0) {
+    latestCpuPercent = Math.max(0, Math.min(100, Math.round(((dTotal - dIdle) / dTotal) * 100)));
+  }
+}, 2000);
+
+function getServerSystemStats() {
+  const totalMemBytes = totalmem();
+  let availMemBytes = freemem();
+  // On Linux, use MemAvailable from /proc/meminfo so page cache is not counted as used RAM
+  if (process.platform === 'linux') {
+    try {
+      const meminfo = readFileSync('/proc/meminfo', 'utf8');
+      const m = meminfo.match(/MemAvailable:\s+(\d+)\s+kB/);
+      if (m) availMemBytes = Number(m[1]) * 1024;
+    } catch {
+      // fallback to os.freemem()
+    }
+  }
+  const usedMemBytes = Math.max(0, totalMemBytes - availMemBytes);
+  const memoryPercent =
+    totalMemBytes > 0 ? Math.max(0, Math.min(100, Math.round((usedMemBytes / totalMemBytes) * 100))) : 0;
+
+  let diskPercent = 0;
+  let diskUsedGb = 0;
+  let diskTotalGb = 0;
+  try {
+    const st = statfsSync(DATA_DIR);
+    const bsize = Number(st.bsize) || 4096;
+    const totalBytes = Number(st.blocks) * bsize;
+    const availBytes = Number(st.bavail ?? st.bfree) * bsize;
+    const usedBytes = Math.max(0, totalBytes - availBytes);
+    if (totalBytes > 0) {
+      diskPercent = Math.max(0, Math.min(100, Math.round((usedBytes / totalBytes) * 100)));
+      diskUsedGb = Number((usedBytes / 1024 ** 3).toFixed(1));
+      diskTotalGb = Number((totalBytes / 1024 ** 3).toFixed(1));
+    }
+  } catch {
+    // ignore on platforms without statfsSync
+  }
+
+  return {
+    cpuPercent: latestCpuPercent,
+    cpuCores: cpus().length,
+    memoryPercent,
+    memoryUsedGb: Number((usedMemBytes / 1024 ** 3).toFixed(1)),
+    memoryTotalGb: Number((totalMemBytes / 1024 ** 3).toFixed(1)),
+    diskPercent,
+    diskUsedGb,
+    diskTotalGb,
+  };
+}
+
 app.get('/api/health', (_req, res) => {
   const now = Date.now();
   let liveWorkers = 0;
@@ -516,6 +588,7 @@ app.get('/api/health', (_req, res) => {
     backoffCameras,
     memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
     standaloneReady: existsSync(DIST_INDEX),
+    system: getServerSystemStats(),
   });
 });
 
@@ -1130,6 +1203,14 @@ async function resolveJpegBufferFromRequest(body) {
 
 app.get('/api/faces/status', requireAuth, (_req, res) => {
   return res.json({ ok: true, ...faceEngine.getStatus() });
+});
+
+app.post('/api/faces/download-models', requireAuth, (req, res) => {
+  if (req.authUser.role === 'viewer') {
+    return res.status(403).json({ ok: false, error: 'Role Viewer tidak dapat mengunduh model AI.' });
+  }
+  faceEngine.downloadDefaultModels().catch(() => undefined);
+  return res.json({ ok: true, status: faceEngine.getStatus() });
 });
 
 app.get('/api/faces/persons', requireAuth, (_req, res) => {

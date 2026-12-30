@@ -31,6 +31,7 @@ import {
   convertImageFileToJpegDataUrl,
   deleteFacePersonApi,
   deleteFaceSampleApi,
+  downloadDefaultFaceModelsApi,
   fetchFacePersonsApi,
   INITIAL_FACE_STATUS,
   registerFacePersonApi,
@@ -130,6 +131,20 @@ export const FaceRecognitionView: React.FC<FaceRecognitionViewProps> = ({
   useEffect(() => {
     loadPersons();
   }, []);
+
+  // Poll while UltraFace + ArcFace ONNX models are downloading
+  useEffect(() => {
+    if (status.downloadState?.status !== 'downloading') return;
+    const t = setInterval(() => {
+      fetchFacePersonsApi().then((res) => {
+        if (res.ok) {
+          setPersons(res.persons);
+          setStatus(res.status);
+        }
+      });
+    }, 2000);
+    return () => clearInterval(t);
+  }, [status.downloadState?.status]);
 
   useEffect(() => {
     if (!selectedRoomId && rooms.length > 0) {
@@ -496,20 +511,44 @@ export const FaceRecognitionView: React.FC<FaceRecognitionViewProps> = ({
           </div>
         </div>
 
-        <div className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4 flex items-center justify-between">
+        <div className="bg-surface-900/90 border border-slate-800 rounded-2xl p-4 flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <p className="text-xs text-slate-400">Face Engine</p>
-            <p className="text-sm font-bold text-white mt-1 truncate">
-              {status.onnxModelLoaded
-                ? `ONNX (${status.onnxMeta?.name || 'MobileFaceNet'})`
-                : 'Built-in Offline Descriptor'}
+            <p className="text-xs text-slate-400">Face AI Engine</p>
+            <p className="text-sm font-bold text-white mt-0.5 truncate">
+              {status.onnxModelLoaded && status.detectorLoaded
+                ? 'UltraFace + ArcFace ONNX'
+                : status.onnxModelLoaded
+                ? `ArcFace ONNX`
+                : 'Built-in Fallback'}
             </p>
-            <p className="text-[11px] text-emerald-400 mt-0.5">
-              Ambang cocok: {Math.round(status.defaultThreshold * 100)}%
+            <p className="text-[11px] text-emerald-400 mt-0.5 truncate">
+              {status.downloadState?.status === 'downloading'
+                ? status.downloadState.step || 'Mengunduh model AI...'
+                : status.onnxModelLoaded && status.detectorLoaded
+                ? `Akurasi Tinggi · Ambang ${Math.round(status.defaultThreshold * 100)}%`
+                : `Ambang ${Math.round(status.defaultThreshold * 100)}% · Klik Unduh AI`}
             </p>
+            {canEdit &&
+              (!status.onnxModelLoaded || !status.detectorLoaded) &&
+              status.downloadState?.status !== 'downloading' && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await downloadDefaultFaceModelsApi();
+                    if (res.ok && res.status) setStatus(res.status);
+                  }}
+                  className="mt-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/45 text-[10px] font-semibold text-emerald-200"
+                >
+                  Unduh UltraFace + ArcFace (~15 MB)
+                </button>
+              )}
           </div>
           <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center shrink-0">
-            <ScanFace className="w-5 h-5" />
+            {status.downloadState?.status === 'downloading' ? (
+              <Loader2 className="w-5 h-5 animate-spin" />
+            ) : (
+              <ScanFace className="w-5 h-5" />
+            )}
           </div>
         </div>
       </section>

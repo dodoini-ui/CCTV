@@ -920,6 +920,7 @@ export default function App() {
           ffmpegAvailable: Boolean(data.ffmpegAvailable),
           ffmpegSource: data.ffmpegSource ?? null,
           activeStreams: Number(data.activeStreams) || 0,
+          system: data.system ?? null,
         });
       } catch {
         setRtspHealth({
@@ -2166,6 +2167,45 @@ export default function App() {
           </nav>
 
           <div className="am-keypad-foot">
+            {/* Compact Server CPU / RAM / Disk Usage Box */}
+            <div
+              className="am-sysbox"
+              title={
+                rtspHealth.system
+                  ? `Server Resources — CPU: ${rtspHealth.system.cpuPercent}% (${rtspHealth.system.cpuCores} core) | RAM: ${rtspHealth.system.memoryUsedGb}/${rtspHealth.system.memoryTotalGb} GB (${rtspHealth.system.memoryPercent}%) | Disk: ${rtspHealth.system.diskUsedGb}/${rtspHealth.system.diskTotalGb} GB (${rtspHealth.system.diskPercent}%)`
+                  : 'Memuat status CPU, RAM & Disk server...'
+              }
+            >
+              {(
+                [
+                  { label: 'CPU', pct: rtspHealth.system?.cpuPercent ?? 0 },
+                  { label: 'RAM', pct: rtspHealth.system?.memoryPercent ?? 0 },
+                  { label: 'DSK', pct: rtspHealth.system?.diskPercent ?? 0 },
+                ] as const
+              ).map((m) => {
+                const barCls =
+                  m.pct >= 85
+                    ? 'bg-rose-500'
+                    : m.pct >= 70
+                    ? 'bg-amber-400'
+                    : 'bg-emerald-400';
+                return (
+                  <div key={m.label} className="am-sysbox__row">
+                    <div className="am-sysbox__head">
+                      <span>{m.label}</span>
+                      <span className="tabular-nums">{rtspHealth.system ? `${m.pct}%` : '--'}</span>
+                    </div>
+                    <div className="am-sysbox__track">
+                      <div
+                        className={`am-sysbox__fill ${barCls}`}
+                        style={{ width: `${Math.min(100, Math.max(0, m.pct))}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
             <button
               type="button"
               onClick={handleLogout}

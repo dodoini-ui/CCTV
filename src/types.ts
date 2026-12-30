@@ -61,8 +61,15 @@ export interface FaceMatchResult {
 
 export interface FaceEngineStatus {
   engine: 'onnx' | 'builtin-hog';
+  detectorLoaded?: boolean;
+  detectorName?: string | null;
   onnxModelLoaded: boolean;
   onnxMeta: { name: string; sizeMb: number; inputSize: number; loadedAt: number } | null;
+  downloadState?: {
+    status: 'idle' | 'downloading' | 'ready' | 'error';
+    step: string;
+    error: string | null;
+  };
   registeredCount: number;
   totalSamples: number;
   defaultThreshold: number;
@@ -232,12 +239,24 @@ export interface ActivityEvent {
   capacity?: number;
 }
 
+export interface ServerSystemStats {
+  cpuPercent: number;
+  cpuCores: number;
+  memoryPercent: number;
+  memoryUsedGb: number;
+  memoryTotalGb: number;
+  diskPercent: number;
+  diskUsedGb: number;
+  diskTotalGb: number;
+}
+
 export interface RtspHealth {
   checked: boolean;
   ok: boolean;
   ffmpegAvailable: boolean;
   ffmpegSource: string | null;
   activeStreams: number;
+  system?: ServerSystemStats | null;
 }
 
 export type AppTheme = 'atmosphere' | 'atmosphere-dark';
